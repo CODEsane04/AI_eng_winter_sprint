@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <defs>
+    <linearGradient id="llama-grad" x1="2" y1="7" x2="22" y2="17" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#60a5fa"/>
+      <stop offset="100%" stop-color="#e0f2fe"/>
+    </linearGradient>
+  </defs>
+  <path d="M12 11.4C10.35 8.55 8.7 6.5 6.45 6.5C3.9 6.5 2.2 9.15 2.2 12.35C2.2 15.35 3.75 17.5 6.15 17.5C8.45 17.5 10.1 15.1 12 12.1C13.9 9.1 15.55 6.5 17.85 6.5C20.25 6.5 21.8 8.85 21.8 12.35C21.8 15.45 20.1 17.5 17.55 17.5C15.3 17.5 13.65 15.35 12 12.4" stroke="url(#llama-grad)" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

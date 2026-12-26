@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <defs>
+    <linearGradient id="chatgpt-grad" x1="3" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f4f4f5"/>
+      <stop offset="65%" stop-color="#d1fae5"/>
+      <stop offset="100%" stop-color="#6ee7b7"/>
+    </linearGradient>
+  </defs>
+  <g stroke="url(#chatgpt-grad)" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M10.82 9.95L13.18 9.95A3.70 3.70 0 1 0 9.69 5.04"/>
+    <path d="M10.82 9.95L13.18 9.95A3.70 3.70 0 1 0 9.69 5.04" transform="rotate(60 12 12)"/>
+    <path d="M10.82 9.95L13.18 9.95A3.70 3.70 0 1 0 9.69 5.04" transform="rotate(120 12 12)"/>
+    <path d="M10.82 9.95L13.18 9.95A3.70 3.70 0 1 0 9.69 5.04" transform="rotate(180 12 12)"/>
+    <path d="M10.82 9.95L13.18 9.95A3.70 3.70 0 1 0 9.69 5.04" transform="rotate(240 12 12)"/>
+    <path d="M10.82 9.95L13.18 9.95A3.70 3.70 0 1 0 9.69 5.04" transform="rotate(300 12 12)"/>
+  </g>
+</svg>

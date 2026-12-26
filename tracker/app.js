@@ -21,24 +21,41 @@
     '<path d="M2.5 4.5H15.5M2.5 9H15.5M2.5 13.5H15.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>' +
     '</svg>';
 
+  const LANDING_ICONS_LEFT = [
+    { file: 'gemini.svg', label: 'Gemini', slot: 'l1' },
+    { file: 'antigravity.svg', label: 'Antigravity', slot: 'l2' },
+    { file: 'claude.svg', label: 'Claude Code', slot: 'l3' },
+    { file: 'chatgpt.svg', label: 'ChatGPT', slot: 'l4' },
+    { file: 'huggingface.svg', label: 'Hugging Face', slot: 'l5' },
+  ];
+
+  const LANDING_ICONS_RIGHT = [
+    { file: 'llama.svg', label: 'Llama', slot: 'r1' },
+    { file: 'mistral.svg', label: 'Mistral', slot: 'r2' },
+    { file: 'deepseek.svg', label: 'DeepSeek', slot: 'r3' },
+    { file: 'ollama.svg', label: 'Ollama', slot: 'r4' },
+    { file: 'mcp.svg', label: 'MCP', slot: 'r5' },
+  ];
+
   /* ------------------------------------------------------------------------
      Runtime State
      ------------------------------------------------------------------------ */
   const auth = {
+    authReady: false,
     user: null,
+    pendingRoute: null,
     syncStatus: 'local', // 'local' | 'syncing' | 'synced' | 'error'
     pendingWrites: 0,
     lastSyncedUserId: null,
     syncInFlight: false,
-    modalOpen: false,
-    modalMode: 'sign_in', // 'sign_in' | 'sign_up'
-    modalBusy: false,
-    modalError: '',
-    modalSuccess: '',
+    landingMode: 'sign_in', // 'sign_in' | 'sign_up'
+    landingBusy: false,
+    landingError: '',
+    landingSuccess: '',
     emailDraft: '',
   };
 
-  let persisted = loadStateFromKey(ANON_STORAGE_KEY);
+  let persisted = cloneDefaultState();
 
   const ui = {
     route: { view: 'hub', trackId: null, projectId: null },
@@ -409,30 +426,60 @@
       if (hasProjectRows || hasEssentialRows) {
         ui.dbReadings = { byProject: byProject, essentialByTrack: essentialByTrack };
         ui.readingSource = 'supabase_db';
-        render();
+        if (auth.user) {
+          render();
+        }
       }
     } catch (_err) {
       // Seamless fallback to local data.js bundle
     }
   }
 
+  function capturePendingRouteFromHash(rawHash) {
+    const h = String(rawHash || '').trim();
+    if (/^#\/(?:track|project)\/.+/.test(h)) {
+      auth.pendingRoute = h;
+    }
+  }
+
+  function applyPendingRouteIfAny() {
+    if (!auth.pendingRoute) {
+      ui.route = parseHash();
+      return;
+    }
+    const targetHash = auth.pendingRoute;
+    auth.pendingRoute = null;
+    if (window.location.hash !== targetHash) {
+      window.location.hash = targetHash;
+    }
+    ui.route = parseHash();
+  }
+
   async function handleUserSignedIn(user) {
     if (!user || !user.id) return;
     if (auth.lastSyncedUserId === user.id || auth.syncInFlight) {
       auth.user = user;
+      auth.authReady = true;
+      applyPendingRouteIfAny();
       render();
       return;
     }
 
     auth.user = user;
+    auth.authReady = true;
     auth.syncInFlight = true;
     auth.syncStatus = 'syncing';
-    render();
+    auth.landingBusy = false;
+    auth.landingError = '';
+    auth.landingSuccess = '';
 
     const sync = getSupabaseSync();
     const anonState = loadStateFromKey(ANON_STORAGE_KEY);
     const cachedUserState = loadStateFromKey(USER_STORAGE_PREFIX + user.id);
     const localCombined = mergeStates(cachedUserState, anonState);
+    persisted = localCombined;
+    applyPendingRouteIfAny();
+    render();
 
     try {
       const pulled = await sync.pullUserState(user.id);
@@ -452,8 +499,8 @@
         }
       }
 
-      // Clear anonymous cache after successful cloud merge so another user on
-      // this browser never inherits this user's local progress
+      // Clear legacy anonymous cache after successful cloud merge so another
+      // user on this browser never inherits this user's local progress
       if (hasAnyProgress(anonState)) {
         try {
           window.localStorage.removeItem(ANON_STORAGE_KEY);
@@ -465,7 +512,7 @@
       auth.lastSyncedUserId = user.id;
       auth.syncStatus = 'synced';
     } catch (_err) {
-      // Fall back to merged local state cleanly if tables are not migrated or offline
+      // Fall back to merged local cache cleanly if tables are not migrated or offline
       persisted = localCombined;
       saveStateToKey(USER_STORAGE_PREFIX + user.id, persisted);
       auth.lastSyncedUserId = user.id;
@@ -478,14 +525,36 @@
   }
 
   function handleUserSignedOutState() {
+    clearTimeout(ui.noteSaveTimer);
     clearTimeout(ui.noteCloudTimer);
     clearTimeout(ui.mdCloudTimer);
     auth.user = null;
+    auth.authReady = true;
     auth.syncStatus = 'local';
     auth.pendingWrites = 0;
     auth.lastSyncedUserId = null;
     auth.syncInFlight = false;
-    persisted = loadStateFromKey(ANON_STORAGE_KEY);
+    auth.pendingRoute = null;
+    auth.landingMode = 'sign_in';
+    auth.landingBusy = false;
+    auth.landingError = '';
+    auth.landingSuccess = '';
+
+    persisted = cloneDefaultState();
+    ui.knowledgeCache = {};
+    ui.activeTab = 'checklist';
+    ui.filter = 'all';
+    ui.readingFilter = 'all';
+    ui.drawerOpen = false;
+    ui.refDrawerOpen = false;
+    ui.essentialsOpen = false;
+    ui.liveUrlEditorOpen = false;
+    ui.mdEditMode = false;
+
+    if (window.location.hash !== '#/') {
+      window.history.replaceState(null, '', '#/');
+    }
+    ui.route = { view: 'hub', trackId: null, projectId: null };
     render();
   }
 
@@ -499,12 +568,14 @@
       }
     }
     handleUserSignedOutState();
-    showToast('Signed out · local_only mode.');
+    showToast('Signed out.');
   }
 
   async function initSupabaseAuth() {
     const sync = getSupabaseSync();
     if (!sync || typeof sync.isAvailable !== 'function' || !sync.isAvailable()) {
+      auth.authReady = true;
+      render();
       return;
     }
 
@@ -525,8 +596,14 @@
           await handleUserSignedIn(res.user);
         }
       } catch (_err) {
-        // Stay cleanly in local_only mode
+        // Fall through to landing gate cleanly
+      } finally {
+        auth.authReady = true;
+        render();
       }
+    } else {
+      auth.authReady = true;
+      render();
     }
   }
 
@@ -1263,6 +1340,13 @@
   }
 
   function onHashChange() {
+    if (!auth.user) {
+      capturePendingRouteFromHash(window.location.hash);
+      ui.route = parseHash();
+      render();
+      return;
+    }
+
     const nextRoute = parseHash();
     const routeChanged =
       nextRoute.view !== ui.route.view ||
@@ -1283,6 +1367,119 @@
 
     render();
     window.scrollTo({ top: 0, behavior: 'auto' });
+  }
+
+  /* ------------------------------------------------------------------------
+     View 0: Pure-Black Boot Screen & AI Arc Auth-Gated Landing Page
+     ------------------------------------------------------------------------ */
+  function renderBootView() {
+    return (
+      '<main class="boot-screen" aria-busy="true" aria-label="Initializing session">' +
+        '<h1 class="boot-brand">AI Arc</h1>' +
+        '<div class="boot-status">' +
+          '<span class="boot-pulse-dot" aria-hidden="true"></span>' +
+          '<span>initializing session...</span>' +
+        '</div>' +
+      '</main>'
+    );
+  }
+
+  function renderFloatingChip(item) {
+    return (
+      '<div class="floating-chip floating-chip-' + escapeHtml(item.slot) + '">' +
+        '<img class="floating-chip-icon" src="./assets/icons/' +
+          escapeHtml(item.file) +
+          '" alt="" width="20" height="20" decoding="async" />' +
+        '<span class="floating-chip-label">' + escapeHtml(item.label) + '</span>' +
+      '</div>'
+    );
+  }
+
+  function renderLandingView() {
+    const sync = getSupabaseSync();
+    const available = Boolean(sync && typeof sync.isAvailable === 'function' && sync.isAvailable());
+    const isSignUp = auth.landingMode === 'sign_up';
+
+    let statusHtml = '';
+    if (auth.landingError) {
+      statusHtml =
+        '<div class="landing-status landing-status-error" role="alert">' +
+          escapeHtml(auth.landingError) +
+        '</div>';
+    } else if (auth.landingSuccess) {
+      statusHtml =
+        '<div class="landing-status landing-status-success" role="status">' +
+          escapeHtml(auth.landingSuccess) +
+        '</div>';
+    } else if (!available) {
+      statusHtml =
+        '<div class="landing-status landing-status-offline" role="status">' +
+          'Cloud authentication requires a connection to Supabase. Reconnect and reload to sign in.' +
+        '</div>';
+    }
+
+    const leftIconsHtml = LANDING_ICONS_LEFT.map(renderFloatingChip).join('');
+    const rightIconsHtml = LANDING_ICONS_RIGHT.map(renderFloatingChip).join('');
+
+    const ctaText = auth.landingBusy
+      ? isSignUp
+        ? 'creating_account...'
+        : 'signing_in...'
+      : isSignUp
+        ? 'create_account →'
+        : 'sign_in →';
+
+    return (
+      '<main class="landing-page">' +
+        '<div class="landing-stage">' +
+          '<aside class="landing-cluster landing-cluster-left" aria-label="Featured AI tools">' +
+            leftIconsHtml +
+          '</aside>' +
+          '<section class="landing-center" aria-label="AI Arc authentication">' +
+            '<header class="landing-hero">' +
+              '<p class="landing-eyebrow">// ai_engineering + agentic_ai_roadmap</p>' +
+              '<h1 class="landing-title">AI Arc</h1>' +
+              '<p class="landing-subtitle">' +
+                '18 production projects, curated reading lists &amp; cloud-synced progress.' +
+              '</p>' +
+            '</header>' +
+            '<div class="landing-auth-card">' +
+              '<div class="landing-auth-tabs" role="tablist" aria-label="Authentication mode">' +
+                '<button type="button" role="tab" class="landing-auth-tab" ' +
+                  'aria-selected="' + String(!isSignUp) + '" ' +
+                  'data-landing-auth-mode="sign_in">sign_in</button>' +
+                '<button type="button" role="tab" class="landing-auth-tab" ' +
+                  'aria-selected="' + String(isSignUp) + '" ' +
+                  'data-landing-auth-mode="sign_up">create_account</button>' +
+              '</div>' +
+              '<form id="landing-auth-form" class="landing-auth-form" novalidate>' +
+                statusHtml +
+                '<div class="landing-field">' +
+                  '<label for="landing-auth-email" class="landing-label">email</label>' +
+                  '<input id="landing-auth-email" class="landing-input" type="email" ' +
+                    'autocomplete="email" placeholder="you@domain.com" ' +
+                    'value="' + escapeHtml(auth.emailDraft) + '" />' +
+                '</div>' +
+                '<div class="landing-field">' +
+                  '<label for="landing-auth-password" class="landing-label">password</label>' +
+                  '<input id="landing-auth-password" class="landing-input" type="password" ' +
+                    'minlength="6" autocomplete="' + (isSignUp ? 'new-password' : 'current-password') + '" ' +
+                    'placeholder="minimum 6 characters" />' +
+                '</div>' +
+                '<button type="submit" class="landing-cta-btn"' +
+                  (auth.landingBusy || !available ? ' disabled' : '') + '>' +
+                  escapeHtml(ctaText) +
+                '</button>' +
+              '</form>' +
+              '<p class="landing-card-footnote">cloud_sync · row-level security · supabase</p>' +
+            '</div>' +
+          '</section>' +
+          '<aside class="landing-cluster landing-cluster-right" aria-label="Featured open-source and protocol tools">' +
+            rightIconsHtml +
+          '</aside>' +
+        '</div>' +
+      '</main>'
+    );
   }
 
   /* ------------------------------------------------------------------------
@@ -1449,76 +1646,9 @@
 
   function renderAuthModal() {
     const portal = document.getElementById('modal-root');
-    if (!portal) return;
-
-    if (!auth.modalOpen) {
+    if (portal) {
       portal.innerHTML = '';
-      return;
     }
-
-    const sync = getSupabaseSync();
-    const available = Boolean(sync && typeof sync.isAvailable === 'function' && sync.isAvailable());
-    const isSignUp = auth.modalMode === 'sign_up';
-
-    const alertHtml = auth.modalError
-      ? '<div class="modal-alert modal-alert-error" role="alert">' +
-          escapeHtml(auth.modalError) +
-        '</div>'
-      : auth.modalSuccess
-        ? '<div class="modal-alert modal-alert-success" role="status">' +
-            escapeHtml(auth.modalSuccess) +
-          '</div>'
-        : !available
-          ? '<div class="modal-alert">Supabase client is currently unavailable (offline or SDK blocked). Your progress still saves safely in localStorage.</div>'
-          : '';
-
-    portal.innerHTML =
-      '<div class="modal-backdrop" data-modal-backdrop="true">' +
-        '<div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">' +
-          '<div class="modal-header">' +
-            '<div>' +
-              '<h2 id="auth-modal-title" class="modal-title">' +
-                (isSignUp ? 'create_account' : 'sign_in') +
-              '</h2>' +
-              '<p class="modal-subtitle">' +
-                'Sync checklist progress, reading lists, notes &amp; live URLs across devices.' +
-              '</p>' +
-            '</div>' +
-            '<button type="button" class="btn btn-sm btn-ghost" data-action="close-auth-modal" aria-label="Close modal">✕</button>' +
-          '</div>' +
-          '<div class="mode-tabs modal-mode-tabs" role="tablist" aria-label="Auth mode">' +
-            '<button type="button" role="tab" class="mode-tab" ' +
-              'aria-selected="' + String(!isSignUp) + '" data-auth-mode="sign_in">sign_in</button>' +
-            '<button type="button" role="tab" class="mode-tab" ' +
-              'aria-selected="' + String(isSignUp) + '" data-auth-mode="sign_up">sign_up</button>' +
-          '</div>' +
-          '<form id="auth-form" class="modal-form" novalidate>' +
-            alertHtml +
-            '<div class="modal-field">' +
-              '<label for="auth-email" class="modal-label">email</label>' +
-              '<input id="auth-email" class="modal-input" type="email" autocomplete="email" ' +
-                'placeholder="you@domain.com" value="' + escapeHtml(auth.emailDraft) + '" />' +
-            '</div>' +
-            '<div class="modal-field">' +
-              '<label for="auth-password" class="modal-label">password</label>' +
-              '<input id="auth-password" class="modal-input" type="password" ' +
-                'autocomplete="' + (isSignUp ? 'new-password' : 'current-password') + '" ' +
-                'placeholder="minimum 6 characters" />' +
-            '</div>' +
-            '<div class="modal-footer">' +
-              '<button type="button" class="btn" data-action="close-auth-modal">cancel</button>' +
-              '<button type="submit" class="btn btn-accent"' +
-                (auth.modalBusy || !available ? ' disabled' : '') + '>' +
-                (auth.modalBusy
-                  ? 'working...'
-                  : isSignUp
-                    ? 'create_account'
-                    : 'sign_in') +
-              '</button>' +
-            '</div>' +
-          '</form>' +
-        '</div>' +
-      '</div>';
   }
 
   /* ------------------------------------------------------------------------
@@ -1588,7 +1718,7 @@
           '<div>' +
             '<h1 class="hub-brand-title">' +
               '<span class="hub-brand-prefix">~/</span>' +
-              escapeHtml(data.hubTitle || 'ai_eng_roadmap') +
+              escapeHtml(data.hubTitle || 'AI Arc') +
             '</h1>' +
             '<p class="hub-brand-subtitle">' +
               escapeHtml(
@@ -2488,6 +2618,29 @@
     const app = document.getElementById('app');
     if (!app) return;
 
+    const isGatedView = !auth.authReady || !auth.user;
+    if (document.documentElement) {
+      document.documentElement.classList.toggle('is-landing', isGatedView);
+    }
+    if (document.body) {
+      document.body.classList.toggle('is-landing', isGatedView);
+    }
+
+    renderAuthModal();
+
+    // 1. Wait for initial Supabase getSession() before revealing landing or tracker
+    if (!auth.authReady) {
+      app.innerHTML = renderBootView();
+      return;
+    }
+
+    // 2. Strict Auth Gate: signed-out users ONLY see the AI Arc Landing Page
+    if (!auth.user) {
+      app.innerHTML = renderLandingView();
+      return;
+    }
+
+    // 3. Authenticated Two-Track Tracker Views
     const data = getPortfolioData();
     if (!data) {
       app.innerHTML =
@@ -2497,7 +2650,6 @@
             '<p class="empty-state-desc">Could not load <code>./data.js</code>. Ensure data.js is served alongside index.html.</p>' +
           '</div>' +
         '</main>';
-      renderAuthModal();
       return;
     }
 
@@ -2512,8 +2664,6 @@
     } else {
       app.innerHTML = renderHub(data);
     }
-
-    renderAuthModal();
   }
 
   function getActiveProject() {
@@ -2536,11 +2686,11 @@
   }
 
   /* ------------------------------------------------------------------------
-     Auth Modal Submit Handler
+     Landing Page Inline Auth Submit Handler
      ------------------------------------------------------------------------ */
-  async function handleAuthFormSubmit() {
-    const emailEl = document.getElementById('auth-email');
-    const passEl = document.getElementById('auth-password');
+  async function handleLandingAuthSubmit() {
+    const emailEl = document.getElementById('landing-auth-email');
+    const passEl = document.getElementById('landing-auth-password');
     if (!emailEl || !passEl) return;
 
     const email = emailEl.value.trim();
@@ -2548,83 +2698,85 @@
     auth.emailDraft = email;
 
     if (!email || !email.includes('@')) {
-      auth.modalError = 'Please enter a valid email address.';
-      auth.modalSuccess = '';
-      renderAuthModal();
-      const el = document.getElementById('auth-email');
+      auth.landingError = 'Please enter a valid email address.';
+      auth.landingSuccess = '';
+      render();
+      const el = document.getElementById('landing-auth-email');
       if (el) el.focus();
       return;
     }
 
     if (!password || password.length < 6) {
-      auth.modalError = 'Password must be at least 6 characters.';
-      auth.modalSuccess = '';
-      renderAuthModal();
-      const el = document.getElementById('auth-password');
+      auth.landingError = 'Password must be at least 6 characters.';
+      auth.landingSuccess = '';
+      render();
+      const el = document.getElementById('landing-auth-password');
       if (el) el.focus();
       return;
     }
 
     const sync = getSupabaseSync();
     if (!sync || typeof sync.isAvailable !== 'function' || !sync.isAvailable()) {
-      auth.modalError = 'Supabase is currently unavailable. Check your connection.';
-      renderAuthModal();
+      auth.landingError =
+        'Cloud authentication requires a connection to Supabase. Check your network and reload.';
+      auth.landingSuccess = '';
+      render();
       return;
     }
 
-    auth.modalBusy = true;
-    auth.modalError = '';
-    auth.modalSuccess = '';
-    renderAuthModal();
+    auth.landingBusy = true;
+    auth.landingError = '';
+    auth.landingSuccess = '';
+    render();
 
     try {
-      if (auth.modalMode === 'sign_up') {
+      if (auth.landingMode === 'sign_up') {
         const res = await sync.signUp(email, password);
         if (res && res.error) {
-          auth.modalError = res.error.message || 'Sign-up failed. Please try again.';
-          auth.modalBusy = false;
-          renderAuthModal();
+          auth.landingError = res.error.message || 'Sign-up failed. Please try again.';
+          auth.landingBusy = false;
+          render();
           return;
         }
         if (res && res.needsEmailConfirmation) {
-          auth.modalBusy = false;
-          auth.modalSuccess =
+          auth.landingBusy = false;
+          auth.landingSuccess =
             'Account created! Check your inbox to confirm your email, then sign in.';
-          auth.modalMode = 'sign_in';
-          renderAuthModal();
+          auth.landingMode = 'sign_in';
+          render();
           return;
         }
-        auth.modalBusy = false;
-        auth.modalOpen = false;
-        auth.modalError = '';
-        auth.modalSuccess = '';
-        renderAuthModal();
+        auth.landingBusy = false;
+        auth.landingError = '';
+        auth.landingSuccess = '';
         showToast('Account created & signed in.');
         if (res && res.user) {
           await handleUserSignedIn(res.user);
+        } else {
+          render();
         }
       } else {
         const res = await sync.signIn(email, password);
         if (res && res.error) {
-          auth.modalError = res.error.message || 'Invalid email or password.';
-          auth.modalBusy = false;
-          renderAuthModal();
+          auth.landingError = res.error.message || 'Invalid email or password.';
+          auth.landingBusy = false;
+          render();
           return;
         }
-        auth.modalBusy = false;
-        auth.modalOpen = false;
-        auth.modalError = '';
-        auth.modalSuccess = '';
-        renderAuthModal();
+        auth.landingBusy = false;
+        auth.landingError = '';
+        auth.landingSuccess = '';
         showToast('Signed in · syncing cloud progress...');
         if (res && res.user) {
           await handleUserSignedIn(res.user);
+        } else {
+          render();
         }
       }
     } catch (err) {
-      auth.modalError = (err && err.message) || 'Authentication request failed.';
-      auth.modalBusy = false;
-      renderAuthModal();
+      auth.landingError = (err && err.message) || 'Authentication request failed.';
+      auth.landingBusy = false;
+      render();
     }
   }
 
@@ -2633,7 +2785,6 @@
      ------------------------------------------------------------------------ */
   function bindGlobalEvents() {
     const app = document.getElementById('app');
-    const modalRoot = document.getElementById('modal-root');
     const importInput = document.getElementById('json-import-input');
 
     if (importInput) {
@@ -2644,13 +2795,6 @@
 
     window.addEventListener('keydown', function (e) {
       if (e.key === 'Escape') {
-        if (auth.modalOpen) {
-          auth.modalOpen = false;
-          auth.modalError = '';
-          auth.modalSuccess = '';
-          renderAuthModal();
-          return;
-        }
         let changed = false;
         if (ui.drawerOpen) {
           ui.drawerOpen = false;
@@ -2664,54 +2808,30 @@
       }
     });
 
-    // Modal event delegation
-    if (modalRoot) {
-      modalRoot.addEventListener('click', function (e) {
-        if (e.target && e.target.hasAttribute('data-modal-backdrop')) {
-          auth.modalOpen = false;
-          auth.modalError = '';
-          auth.modalSuccess = '';
-          renderAuthModal();
-          return;
-        }
-
-        const closeBtn = e.target.closest('[data-action="close-auth-modal"]');
-        if (closeBtn) {
-          auth.modalOpen = false;
-          auth.modalError = '';
-          auth.modalSuccess = '';
-          renderAuthModal();
-          return;
-        }
-
-        const modeBtn = e.target.closest('[data-auth-mode]');
-        if (modeBtn) {
-          const nextMode = modeBtn.getAttribute('data-auth-mode');
-          if (nextMode === 'sign_in' || nextMode === 'sign_up') {
-            const emailInput = document.getElementById('auth-email');
-            if (emailInput) auth.emailDraft = emailInput.value;
-            auth.modalMode = nextMode;
-            auth.modalError = '';
-            auth.modalSuccess = '';
-            renderAuthModal();
-            const focused = document.getElementById('auth-email');
-            if (focused) focused.focus();
-          }
-        }
-      });
-
-      modalRoot.addEventListener('submit', function (e) {
-        if (e.target && e.target.id === 'auth-form') {
-          e.preventDefault();
-          handleAuthFormSubmit();
-        }
-      });
-    }
-
     if (!app) return;
 
     // Click delegation inside #app
     app.addEventListener('click', function (e) {
+      const landingModeBtn = e.target.closest('[data-landing-auth-mode]');
+      if (landingModeBtn) {
+        const nextMode = landingModeBtn.getAttribute('data-landing-auth-mode');
+        if (nextMode === 'sign_in' || nextMode === 'sign_up') {
+          const emailInput = document.getElementById('landing-auth-email');
+          if (emailInput) auth.emailDraft = emailInput.value;
+          auth.landingMode = nextMode;
+          auth.landingError = '';
+          auth.landingSuccess = '';
+          render();
+          const focused = document.getElementById('landing-auth-email');
+          if (focused) focused.focus();
+        }
+        return;
+      }
+
+      if (!auth.user) {
+        return;
+      }
+
       if (e.target.closest('[data-stop-card="true"]')) {
         return;
       }
@@ -2783,17 +2903,6 @@
       const project = getActiveProject();
 
       switch (action) {
-        case 'open-auth-modal':
-          auth.modalOpen = true;
-          auth.modalMode = 'sign_in';
-          auth.modalError = '';
-          auth.modalSuccess = '';
-          renderAuthModal();
-          setTimeout(function () {
-            const emailInput = document.getElementById('auth-email');
-            if (emailInput) emailInput.focus();
-          }, 0);
-          break;
         case 'sign-out':
           performSignOut();
           break;
@@ -2979,10 +3088,17 @@
       }
     });
 
-    // Form submit for inline Live URL editor
+    // Form submit for inline Landing Auth & Live URL editor
     app.addEventListener('submit', function (e) {
+      if (e.target && e.target.id === 'landing-auth-form') {
+        e.preventDefault();
+        handleLandingAuthSubmit();
+        return;
+      }
+
       if (e.target && e.target.id === 'live-url-form') {
         e.preventDefault();
+        if (!auth.user) return;
         const project = getActiveProject();
         const input = document.getElementById('live-url-input');
         if (!project || !input) return;
@@ -3013,8 +3129,15 @@
       }
     });
 
-    // Live auto-save for Notes Scratchpad & Markdown Editor
+    // Live auto-save for Landing Email Draft, Notes Scratchpad & Markdown Editor
     app.addEventListener('input', function (e) {
+      if (e.target && e.target.id === 'landing-auth-email') {
+        auth.emailDraft = e.target.value;
+        return;
+      }
+
+      if (!auth.user) return;
+
       if (e.target && e.target.id === 'day-notes-textarea') {
         const key = e.target.getAttribute('data-note-key');
         const val = e.target.value;
@@ -3120,6 +3243,7 @@
      Bootstrap
      ------------------------------------------------------------------------ */
   function init() {
+    capturePendingRouteFromHash(window.location.hash);
     if (!window.location.hash) {
       window.history.replaceState(null, '', '#/');
     }

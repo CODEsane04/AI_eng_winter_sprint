@@ -1,5 +1,5 @@
 window.PORTFOLIO_DATA = {
-  hubTitle: "ai_eng_roadmap",
+  hubTitle: "AI Arc",
   hubSubtitle:
     "Two core engineering tracks · interactive checklists, verified reading lists & system design notes",
   tracks: [

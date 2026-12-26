@@ -25,6 +25,7 @@ COPY tracker/styles.css /usr/share/nginx/html/styles.css
 COPY tracker/app.js /usr/share/nginx/html/app.js
 COPY tracker/data.js /usr/share/nginx/html/data.js
 COPY tracker/supabase-client.js /usr/share/nginx/html/supabase-client.js
+COPY tracker/assets /usr/share/nginx/html/assets
 
 # Single source of truth for Project 01 system design notes
 # (When future per-project knowledge/*.md files are added, copy them here too.)
