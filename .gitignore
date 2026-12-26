@@ -1,0 +1,32 @@
+# Environment & Secrets (NEVER commit real credentials)
+.env
+.env.*
+!.env.example
+
+# Python virtual environments & bytecode
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# OS & Editor artifacts
+.DS_Store
+
+# Node dependencies
+node_modules/
+
+# Local RAG ingestion data (keep raw PDFs & processed outputs out of git)
+data/raw/
+data/processed/
+
+# Supabase CLI ephemeral local state
+supabase/.temp/
+supabase/.branches/
+
+# Local SQLite / database dumps
+*.sqlite
+*.db

@@ -1,0 +1,15 @@
+# Keep Docker builds of tracker/Dockerfile tiny and fast
+.git
+.gitignore
+.env
+.env.*
+.venv
+node_modules
+__pycache__
+.DS_Store
+data/
+supabase/
+*.docx
+curriculum.md
+websiteinstructions.md
+.agents/

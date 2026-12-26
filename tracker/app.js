@@ -1,13 +1,16 @@
 /* ==========================================================================
-   AI Engineering Portfolio & Curriculum Hub — Client Application
-   Zero-dependency vanilla JS · Hash routing · LocalStorage + JSON Sync
+   AI Engineering & Agentic AI Roadmap Hub — Client Application
+   Zero-dependency vanilla JS · Two-Track Hash Routing
+   LocalStorage + JSON Sync + Optional Supabase Auth & Multi-User Cloud Sync
    Built-in XSS-safe Markdown Renderer
    ========================================================================== */
 
 (function () {
   'use strict';
 
-  const STORAGE_KEY = 'ai_eng_4months_tracker_v1';
+  const ANON_STORAGE_KEY = 'ai_eng_4months_tracker_v1';
+  const USER_STORAGE_PREFIX = 'ai_eng_4months_tracker_user_';
+
   const CHECK_ICON_SVG =
     '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">' +
     '<path d="M2.2 6.2L4.8 8.8L9.8 3.2" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>' +
@@ -21,41 +24,67 @@
   /* ------------------------------------------------------------------------
      Runtime State
      ------------------------------------------------------------------------ */
-  let persisted = loadState();
+  const auth = {
+    user: null,
+    syncStatus: 'local', // 'local' | 'syncing' | 'synced' | 'error'
+    pendingWrites: 0,
+    lastSyncedUserId: null,
+    syncInFlight: false,
+    modalOpen: false,
+    modalMode: 'sign_in', // 'sign_in' | 'sign_up'
+    modalBusy: false,
+    modalError: '',
+    modalSuccess: '',
+    emailDraft: '',
+  };
+
+  let persisted = loadStateFromKey(ANON_STORAGE_KEY);
+
   const ui = {
-    route: { view: 'hub', projectId: null },
-    activeTab: 'checklist', // 'checklist' | 'knowledge'
+    route: { view: 'hub', trackId: null, projectId: null },
+    activeTab: 'checklist', // 'checklist' | 'reading' | 'knowledge'
     filter: 'all', // 'all' | 'todo' | 'done'
+    readingFilter: 'all', // 'all' | 'must_read' | 'unread' | 'read'
     drawerOpen: false,
     refDrawerOpen: false,
+    essentialsOpen: false,
     liveUrlEditorOpen: false,
     mdEditMode: false,
-    knowledgeCache: {}, // projectId -> { status: 'idle'|'loading'|'loaded'|'missing'|'error', content, sourceUrl }
+    knowledgeCache: {}, // projectId -> { status: 'idle'|'loading'|'loaded'|'missing'|'no_file', content, sourceUrl }
+    readingSource: 'local_bundle', // 'local_bundle' | 'supabase_db'
+    dbReadings: null, // { byProject, essentialByTrack }
     noteSaveTimer: null,
+    noteCloudTimer: null,
+    mdCloudTimer: null,
   };
 
   /* ------------------------------------------------------------------------
-     State Persistence & JSON Export/Import
+     Supabase Client Accessor
      ------------------------------------------------------------------------ */
-  function loadState() {
-    try {
-      const raw = window.localStorage.getItem(STORAGE_KEY);
-      if (!raw) return cloneDefaultState();
-      const parsed = JSON.parse(raw);
-      return sanitizeImportedState(parsed);
-    } catch (_err) {
-      return cloneDefaultState();
+  function getSupabaseSync() {
+    if (typeof window !== 'undefined' && window.SUPABASE_SYNC) {
+      return window.SUPABASE_SYNC;
     }
+    return null;
   }
 
+  function isCloudReady() {
+    const sync = getSupabaseSync();
+    return Boolean(auth.user && sync && typeof sync.isAvailable === 'function' && sync.isAvailable());
+  }
+
+  /* ------------------------------------------------------------------------
+     State Persistence, Namespacing & JSON Export/Import
+     ------------------------------------------------------------------------ */
   function cloneDefaultState() {
     return {
-      version: 1,
+      version: 2,
       updatedAt: null,
-      checked: {},
+      checkedTasks: {},
+      checkedReadings: {},
       notes: {},
       liveUrls: {},
-      mdOverrides: {},
+      knowledgeOverrides: {},
       lastDayByProject: {},
     };
   }
@@ -64,58 +93,171 @@
     const clean = cloneDefaultState();
     if (!input || typeof input !== 'object') return clean;
 
-    if (input.checked && typeof input.checked === 'object') {
-      for (const [k, v] of Object.entries(input.checked)) {
-        if (v === true) clean.checked[String(k)] = true;
+    // Support both v2 (checkedTasks) and v1 (checked) keys seamlessly
+    const rawTasks =
+      input.checkedTasks && typeof input.checkedTasks === 'object'
+        ? input.checkedTasks
+        : input.checked && typeof input.checked === 'object'
+          ? input.checked
+          : null;
+    if (rawTasks) {
+      for (const [k, v] of Object.entries(rawTasks)) {
+        if (v === true) clean.checkedTasks[String(k)] = true;
       }
     }
+
+    if (input.checkedReadings && typeof input.checkedReadings === 'object') {
+      for (const [k, v] of Object.entries(input.checkedReadings)) {
+        if (v === true) clean.checkedReadings[String(k)] = true;
+      }
+    }
+
     if (input.notes && typeof input.notes === 'object') {
       for (const [k, v] of Object.entries(input.notes)) {
         if (typeof v === 'string' && v.length > 0) clean.notes[String(k)] = v;
       }
     }
+
     if (input.liveUrls && typeof input.liveUrls === 'object') {
       for (const [k, v] of Object.entries(input.liveUrls)) {
         const normalized = normalizeExternalUrl(v);
         if (normalized) clean.liveUrls[String(k)] = normalized;
       }
     }
-    if (input.mdOverrides && typeof input.mdOverrides === 'object') {
-      for (const [k, v] of Object.entries(input.mdOverrides)) {
-        if (typeof v === 'string') clean.mdOverrides[String(k)] = v;
+
+    // Support both v2 (knowledgeOverrides) and v1 (mdOverrides)
+    const rawMd =
+      input.knowledgeOverrides && typeof input.knowledgeOverrides === 'object'
+        ? input.knowledgeOverrides
+        : input.mdOverrides && typeof input.mdOverrides === 'object'
+          ? input.mdOverrides
+          : null;
+    if (rawMd) {
+      for (const [k, v] of Object.entries(rawMd)) {
+        if (typeof v === 'string') clean.knowledgeOverrides[String(k)] = v;
       }
     }
+
     if (input.lastDayByProject && typeof input.lastDayByProject === 'object') {
       for (const [k, v] of Object.entries(input.lastDayByProject)) {
         if (typeof v === 'string') clean.lastDayByProject[String(k)] = v;
       }
     }
+
     if (typeof input.updatedAt === 'string') {
       clean.updatedAt = input.updatedAt;
     }
+
     return clean;
   }
 
-  function saveState() {
-    persisted.updatedAt = new Date().toISOString();
+  function getActiveStorageKey() {
+    if (auth.user && auth.user.id) {
+      return USER_STORAGE_PREFIX + auth.user.id;
+    }
+    return ANON_STORAGE_KEY;
+  }
+
+  function loadStateFromKey(key) {
     try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(persisted));
+      const raw = window.localStorage.getItem(key);
+      if (!raw) return cloneDefaultState();
+      return sanitizeImportedState(JSON.parse(raw));
+    } catch (_err) {
+      return cloneDefaultState();
+    }
+  }
+
+  function saveStateToKey(key, stateObj) {
+    stateObj.updatedAt = new Date().toISOString();
+    try {
+      window.localStorage.setItem(key, JSON.stringify(stateObj));
     } catch (_err) {
       showToast('Storage quota exceeded — export JSON to back up.', true);
     }
   }
 
+  function saveState() {
+    saveStateToKey(getActiveStorageKey(), persisted);
+  }
+
+  function hasAnyProgress(stateObj) {
+    if (!stateObj) return false;
+    return (
+      Object.keys(stateObj.checkedTasks || {}).length > 0 ||
+      Object.keys(stateObj.checkedReadings || {}).length > 0 ||
+      Object.keys(stateObj.notes || {}).length > 0 ||
+      Object.keys(stateObj.liveUrls || {}).length > 0 ||
+      Object.keys(stateObj.knowledgeOverrides || {}).length > 0
+    );
+  }
+
+  function mergeStates(preferredState, fallbackState) {
+    const merged = cloneDefaultState();
+    const pref = sanitizeImportedState(preferredState);
+    const fall = sanitizeImportedState(fallbackState);
+
+    // Union of checked tasks & readings so progress is never lost
+    for (const [k, v] of Object.entries(fall.checkedTasks)) {
+      if (v === true) merged.checkedTasks[k] = true;
+    }
+    for (const [k, v] of Object.entries(pref.checkedTasks)) {
+      if (v === true) merged.checkedTasks[k] = true;
+    }
+
+    for (const [k, v] of Object.entries(fall.checkedReadings)) {
+      if (v === true) merged.checkedReadings[k] = true;
+    }
+    for (const [k, v] of Object.entries(pref.checkedReadings)) {
+      if (v === true) merged.checkedReadings[k] = true;
+    }
+
+    // Prefer primary state when present, retain fallback-only entries
+    merged.notes = Object.assign({}, fall.notes, pref.notes);
+    merged.liveUrls = Object.assign({}, fall.liveUrls, pref.liveUrls);
+    merged.knowledgeOverrides = Object.assign({}, fall.knowledgeOverrides, pref.knowledgeOverrides);
+    merged.lastDayByProject = Object.assign({}, fall.lastDayByProject, pref.lastDayByProject);
+    merged.updatedAt = new Date().toISOString();
+    return merged;
+  }
+
+  function hasUnsyncedLocalDiff(cloudState, mergedState) {
+    const cloud = sanitizeImportedState(cloudState);
+    for (const k of Object.keys(mergedState.checkedTasks)) {
+      if (!cloud.checkedTasks[k]) return true;
+    }
+    for (const k of Object.keys(mergedState.checkedReadings)) {
+      if (!cloud.checkedReadings[k]) return true;
+    }
+    for (const [k, v] of Object.entries(mergedState.notes)) {
+      if (v && cloud.notes[k] !== v) return true;
+    }
+    for (const [k, v] of Object.entries(mergedState.liveUrls)) {
+      if (v && cloud.liveUrls[k] !== v) return true;
+    }
+    for (const [k, v] of Object.entries(mergedState.knowledgeOverrides)) {
+      if (v != null && cloud.knowledgeOverrides[k] !== v) return true;
+    }
+    return false;
+  }
+
   function exportJsonState() {
     const payload = JSON.stringify(
       {
-        ...persisted,
+        version: 2,
         exportedAt: new Date().toISOString(),
+        checkedTasks: persisted.checkedTasks,
+        checkedReadings: persisted.checkedReadings,
+        notes: persisted.notes,
+        liveUrls: persisted.liveUrls,
+        knowledgeOverrides: persisted.knowledgeOverrides,
+        lastDayByProject: persisted.lastDayByProject,
       },
       null,
       2
     );
     const stamp = new Date().toISOString().slice(0, 10);
-    triggerFileDownload(payload, `ai-eng-tracker-${stamp}.json`, 'application/json');
+    triggerFileDownload(payload, 'ai-eng-roadmap-' + stamp + '.json', 'application/json');
     showToast('Exported progress JSON.');
   }
 
@@ -141,6 +283,14 @@
         saveState();
         showToast('Imported progress JSON successfully.');
         render();
+
+        if (isCloudReady()) {
+          const sync = getSupabaseSync();
+          const userId = auth.user.id;
+          runCloudWrite(function () {
+            return sync.mergeLocalToCloud(userId, persisted);
+          });
+        }
       } catch (_err) {
         showToast('Import failed: invalid JSON file.', true);
       }
@@ -166,7 +316,222 @@
   }
 
   /* ------------------------------------------------------------------------
-     Helpers: HTML Escaping, URL Safety, Portfolio Queries
+     Supabase Cloud Sync & Auth Lifecycle
+     ------------------------------------------------------------------------ */
+  function updateSyncBadgesInDom() {
+    const badges = document.querySelectorAll('[data-sync-badge]');
+    const info = getSyncBadgeMeta();
+    badges.forEach(function (el) {
+      el.className = 'sync-pill ' + info.cls;
+      el.innerHTML = '<span class="badge-dot"></span>' + escapeHtml(info.label);
+    });
+  }
+
+  function getSyncBadgeMeta() {
+    if (!auth.user) {
+      return { cls: 'sync-pill-local', label: 'local_only' };
+    }
+    if (auth.syncStatus === 'syncing') {
+      return { cls: 'sync-pill-syncing', label: 'syncing...' };
+    }
+    if (auth.syncStatus === 'error') {
+      return { cls: 'sync-pill-error', label: 'sync_err' };
+    }
+    return { cls: 'sync-pill-synced', label: 'synced' };
+  }
+
+  async function runCloudWrite(fn) {
+    if (!isCloudReady()) return;
+    auth.pendingWrites += 1;
+    auth.syncStatus = 'syncing';
+    updateSyncBadgesInDom();
+
+    try {
+      const result = await fn();
+      if (result && result.error) {
+        throw result.error;
+      }
+      auth.pendingWrites = Math.max(0, auth.pendingWrites - 1);
+      if (auth.pendingWrites === 0) {
+        auth.syncStatus = 'synced';
+      }
+    } catch (_err) {
+      auth.pendingWrites = Math.max(0, auth.pendingWrites - 1);
+      auth.syncStatus = 'error';
+      showToast('Cloud sync error — changes saved locally.', true);
+    } finally {
+      updateSyncBadgesInDom();
+    }
+  }
+
+  function syncProjectSettingsToCloud(projectId) {
+    if (!isCloudReady() || !projectId) return;
+    const sync = getSupabaseSync();
+    const userId = auth.user.id;
+    const liveUrl = persisted.liveUrls[projectId] || null;
+    const knowledgeOverride =
+      persisted.knowledgeOverrides[projectId] != null
+        ? persisted.knowledgeOverrides[projectId]
+        : null;
+
+    runCloudWrite(function () {
+      return sync.upsertProjectSettings(userId, projectId, {
+        live_url: liveUrl,
+        knowledge_override: knowledgeOverride,
+      });
+    });
+  }
+
+  async function loadReadingLinksFromSupabase() {
+    const sync = getSupabaseSync();
+    if (!sync || typeof sync.isAvailable !== 'function' || !sync.isAvailable()) {
+      return;
+    }
+    if (typeof sync.fetchReadingLinks !== 'function') return;
+
+    try {
+      const res = await sync.fetchReadingLinks();
+      if (!res || res.error) return;
+
+      const byProject = res.byProject && typeof res.byProject === 'object' ? res.byProject : {};
+      const essentialByTrack =
+        res.essentialByTrack && typeof res.essentialByTrack === 'object'
+          ? res.essentialByTrack
+          : {};
+
+      const hasProjectRows = Object.values(byProject).some(function (arr) {
+        return Array.isArray(arr) && arr.length > 0;
+      });
+      const hasEssentialRows = Object.values(essentialByTrack).some(function (arr) {
+        return Array.isArray(arr) && arr.length > 0;
+      });
+
+      if (hasProjectRows || hasEssentialRows) {
+        ui.dbReadings = { byProject: byProject, essentialByTrack: essentialByTrack };
+        ui.readingSource = 'supabase_db';
+        render();
+      }
+    } catch (_err) {
+      // Seamless fallback to local data.js bundle
+    }
+  }
+
+  async function handleUserSignedIn(user) {
+    if (!user || !user.id) return;
+    if (auth.lastSyncedUserId === user.id || auth.syncInFlight) {
+      auth.user = user;
+      render();
+      return;
+    }
+
+    auth.user = user;
+    auth.syncInFlight = true;
+    auth.syncStatus = 'syncing';
+    render();
+
+    const sync = getSupabaseSync();
+    const anonState = loadStateFromKey(ANON_STORAGE_KEY);
+    const cachedUserState = loadStateFromKey(USER_STORAGE_PREFIX + user.id);
+    const localCombined = mergeStates(cachedUserState, anonState);
+
+    try {
+      const pulled = await sync.pullUserState(user.id);
+      if (pulled && pulled.error) {
+        throw pulled.error;
+      }
+
+      const cloudState = sanitizeImportedState(pulled || {});
+      const merged = mergeStates(cloudState, localCombined);
+      persisted = merged;
+      saveStateToKey(USER_STORAGE_PREFIX + user.id, persisted);
+
+      if (hasUnsyncedLocalDiff(cloudState, merged)) {
+        const mergeRes = await sync.mergeLocalToCloud(user.id, merged);
+        if (mergeRes && mergeRes.error) {
+          throw mergeRes.error;
+        }
+      }
+
+      // Clear anonymous cache after successful cloud merge so another user on
+      // this browser never inherits this user's local progress
+      if (hasAnyProgress(anonState)) {
+        try {
+          window.localStorage.removeItem(ANON_STORAGE_KEY);
+        } catch (_e) {
+          // ignore
+        }
+      }
+
+      auth.lastSyncedUserId = user.id;
+      auth.syncStatus = 'synced';
+    } catch (_err) {
+      // Fall back to merged local state cleanly if tables are not migrated or offline
+      persisted = localCombined;
+      saveStateToKey(USER_STORAGE_PREFIX + user.id, persisted);
+      auth.lastSyncedUserId = user.id;
+      auth.syncStatus = 'error';
+      showToast('Signed in, but cloud sync failed — using local cache.', true);
+    } finally {
+      auth.syncInFlight = false;
+      render();
+    }
+  }
+
+  function handleUserSignedOutState() {
+    clearTimeout(ui.noteCloudTimer);
+    clearTimeout(ui.mdCloudTimer);
+    auth.user = null;
+    auth.syncStatus = 'local';
+    auth.pendingWrites = 0;
+    auth.lastSyncedUserId = null;
+    auth.syncInFlight = false;
+    persisted = loadStateFromKey(ANON_STORAGE_KEY);
+    render();
+  }
+
+  async function performSignOut() {
+    const sync = getSupabaseSync();
+    if (sync && typeof sync.signOut === 'function') {
+      try {
+        await sync.signOut();
+      } catch (_err) {
+        // Still reset local session state cleanly
+      }
+    }
+    handleUserSignedOutState();
+    showToast('Signed out · local_only mode.');
+  }
+
+  async function initSupabaseAuth() {
+    const sync = getSupabaseSync();
+    if (!sync || typeof sync.isAvailable !== 'function' || !sync.isAvailable()) {
+      return;
+    }
+
+    if (typeof sync.onAuthStateChange === 'function') {
+      sync.onAuthStateChange(function (user) {
+        if (user && user.id) {
+          handleUserSignedIn(user);
+        } else if (auth.user) {
+          handleUserSignedOutState();
+        }
+      });
+    }
+
+    if (typeof sync.getSession === 'function') {
+      try {
+        const res = await sync.getSession();
+        if (res && res.user && res.user.id) {
+          await handleUserSignedIn(res.user);
+        }
+      } catch (_err) {
+        // Stay cleanly in local_only mode
+      }
+    }
+  }
+
+  /* ------------------------------------------------------------------------
+     Helpers: HTML Escaping, URL Safety, Tracks & Portfolio Queries
      ------------------------------------------------------------------------ */
   function escapeHtml(str) {
     return String(str == null ? '' : str)
@@ -195,7 +560,12 @@
   function isSafeHref(url) {
     const trimmed = String(url == null ? '' : url).trim();
     if (!trimmed) return false;
-    if (trimmed.startsWith('#') || trimmed.startsWith('/') || trimmed.startsWith('./') || trimmed.startsWith('../')) {
+    if (
+      trimmed.startsWith('#') ||
+      trimmed.startsWith('/') ||
+      trimmed.startsWith('./') ||
+      trimmed.startsWith('../')
+    ) {
       return true;
     }
     try {
@@ -226,13 +596,86 @@
     return null;
   }
 
+  function getTracks(data) {
+    if (data && Array.isArray(data.tracks) && data.tracks.length > 0) {
+      return data.tracks;
+    }
+    return [
+      {
+        id: 'ai-engineering',
+        index: '01',
+        title: 'AI Engineering Core Track',
+        shortTitle: 'AI Engineering',
+        tagline: (data && data.hubSubtitle) || '5 production AI engineering sprints',
+        badge: ((data && Array.isArray(data.projects) ? data.projects.length : 0) + ' projects'),
+        status: 'in_progress',
+        minimumPathIds: [],
+        essentialReadings: [],
+      },
+    ];
+  }
+
+  function getTrackById(data, trackId) {
+    return (
+      getTracks(data).find(function (t) {
+        return t.id === trackId;
+      }) || null
+    );
+  }
+
+  function getTrackProjects(data, trackId) {
+    const projects = Array.isArray(data && data.projects) ? data.projects : [];
+    return projects.filter(function (p) {
+      return (p.trackId || 'ai-engineering') === trackId;
+    });
+  }
+
+  function getProjectReadingList(project) {
+    if (!project) return [];
+    if (
+      ui.readingSource === 'supabase_db' &&
+      ui.dbReadings &&
+      ui.dbReadings.byProject &&
+      Array.isArray(ui.dbReadings.byProject[project.id]) &&
+      ui.dbReadings.byProject[project.id].length > 0
+    ) {
+      return ui.dbReadings.byProject[project.id];
+    }
+    return Array.isArray(project.readingList) ? project.readingList : [];
+  }
+
+  function getTrackEssentialReadings(track) {
+    if (!track) return [];
+    if (
+      ui.readingSource === 'supabase_db' &&
+      ui.dbReadings &&
+      ui.dbReadings.essentialByTrack &&
+      Array.isArray(ui.dbReadings.essentialByTrack[track.id]) &&
+      ui.dbReadings.essentialByTrack[track.id].length > 0
+    ) {
+      return ui.dbReadings.essentialByTrack[track.id];
+    }
+    return Array.isArray(track.essentialReadings) ? track.essentialReadings : [];
+  }
+
+  function getReadingStats(items) {
+    const list = Array.isArray(items) ? items : [];
+    const total = list.length;
+    let done = 0;
+    for (const item of list) {
+      if (item && persisted.checkedReadings[item.id]) done += 1;
+    }
+    const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+    return { done: done, total: total, pct: pct };
+  }
+
   function getProjectDays(project) {
     const days = [];
     const phases = Array.isArray(project && project.phases) ? project.phases : [];
     for (const phase of phases) {
       const phaseDays = Array.isArray(phase && phase.days) ? phase.days : [];
       for (const day of phaseDays) {
-        days.push({ phase, day });
+        days.push({ phase: phase, day: day });
       }
     }
     return days;
@@ -243,10 +686,10 @@
     const total = tasks.length;
     let done = 0;
     for (const task of tasks) {
-      if (persisted.checked[task.id]) done += 1;
+      if (persisted.checkedTasks[task.id]) done += 1;
     }
     const pct = total > 0 ? Math.round((done / total) * 100) : 0;
-    return { done, total, pct };
+    return { done: done, total: total, pct: pct };
   }
 
   function getProjectStats(project) {
@@ -259,8 +702,60 @@
       done += stats.done;
     }
     const pct = total > 0 ? Math.round((done / total) * 100) : 0;
-    const effectiveStatus = total > 0 && done === total ? 'completed' : project.status || 'upcoming';
-    return { done, total, pct, effectiveStatus };
+    const effectiveStatus =
+      total > 0 && done === total
+        ? 'completed'
+        : done > 0
+          ? 'in_progress'
+          : project.status || 'upcoming';
+    return { done: done, total: total, pct: pct, effectiveStatus: effectiveStatus };
+  }
+
+  function getTrackStats(data, track) {
+    const projects = getTrackProjects(data, track.id);
+    let totalTasks = 0;
+    let doneTasks = 0;
+    let deployedCount = 0;
+    const readingMap = new Map();
+
+    for (const project of projects) {
+      const ps = getProjectStats(project);
+      totalTasks += ps.total;
+      doneTasks += ps.done;
+      if (persisted.liveUrls[project.id]) deployedCount += 1;
+      for (const item of getProjectReadingList(project)) {
+        if (item && item.id) readingMap.set(item.id, item);
+      }
+    }
+
+    for (const ess of getTrackEssentialReadings(track)) {
+      if (ess && ess.id) readingMap.set(ess.id, ess);
+    }
+
+    const totalReadings = readingMap.size;
+    let doneReadings = 0;
+    readingMap.forEach(function (_item, id) {
+      if (persisted.checkedReadings[id]) doneReadings += 1;
+    });
+
+    const taskPct = totalTasks > 0 ? Math.round((doneTasks / totalTasks) * 100) : 0;
+    const readingPct = totalReadings > 0 ? Math.round((doneReadings / totalReadings) * 100) : 0;
+    const effectiveStatus =
+      totalTasks > 0 && doneTasks === totalTasks
+        ? 'completed'
+        : track.status || 'in_progress';
+
+    return {
+      projectCount: projects.length,
+      doneTasks: doneTasks,
+      totalTasks: totalTasks,
+      taskPct: taskPct,
+      doneReadings: doneReadings,
+      totalReadings: totalReadings,
+      readingPct: readingPct,
+      deployedCount: deployedCount,
+      effectiveStatus: effectiveStatus,
+    };
   }
 
   function getSelectedDayEntry(project) {
@@ -274,7 +769,7 @@
   }
 
   function getNoteKey(projectId, dayId) {
-    return `${projectId}:${dayId}`;
+    return projectId + ':' + dayId;
   }
 
   function showToast(message, isError) {
@@ -293,15 +788,22 @@
      Zero-Dependency XSS-Safe Markdown Renderer
      Supports: headings, paragraphs, bold/italic/strikethrough, inline code,
      fenced code blocks / ASCII diagrams, GFM tables, blockquotes, nested
-     ordered/unordered/task lists, safe links, horizontal rules.
+     ordered/unordered/task lists, safe links, horizontal rules, and skips
+     standalone HTML comments outside code blocks.
      ------------------------------------------------------------------------ */
   function applyInlineEmphasis(escapedText) {
     let text = escapedText;
     text = text.replace(/\*\*\*([^*\n]+)\*\*\*/g, '<strong><em>$1</em></strong>');
     text = text.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-    text = text.replace(/(^|[^A-Za-z0-9_])__([^_\n]+)__(?=$|[^A-Za-z0-9_])/g, '$1<strong>$2</strong>');
+    text = text.replace(
+      /(^|[^A-Za-z0-9_])__([^_\n]+)__(?=$|[^A-Za-z0-9_])/g,
+      '$1<strong>$2</strong>'
+    );
     text = text.replace(/\*([^*\n]+)\*/g, '<em>$1</em>');
-    text = text.replace(/(^|[^A-Za-z0-9_])_([^_\n]+)_(?=$|[^A-Za-z0-9_])/g, '$1<em>$2</em>');
+    text = text.replace(
+      /(^|[^A-Za-z0-9_])_([^_\n]+)_(?=$|[^A-Za-z0-9_])/g,
+      '$1<em>$2</em>'
+    );
     text = text.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
     return text;
   }
@@ -317,25 +819,29 @@
       return '\u0000TOK' + idx + '\u0000';
     });
 
-    // 2. Markdown links [label](url) with strict protocol validation;
-    //    protect generated <a> tags so URL underscores/asterisks are never altered
-    text = text.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+&quot;[^&]*&quot;)?\)/g, function (_m, label, rawUrl) {
-      const unescapedUrl = rawUrl.replace(/&amp;/g, '&');
-      const formattedLabel = applyInlineEmphasis(label);
-      if (!isSafeHref(unescapedUrl)) {
-        return formattedLabel;
+    // 2. Markdown links [label](url) with strict protocol validation
+    text = text.replace(
+      /\[([^\]]+)\]\(([^)\s]+)(?:\s+&quot;[^&]*&quot;)?\)/g,
+      function (_m, label, rawUrl) {
+        const unescapedUrl = rawUrl.replace(/&amp;/g, '&');
+        const formattedLabel = applyInlineEmphasis(label);
+        if (!isSafeHref(unescapedUrl)) {
+          return formattedLabel;
+        }
+        const isExternal = /^https?:\/\//i.test(unescapedUrl);
+        const attrs = isExternal ? ' target="_blank" rel="noopener noreferrer"' : '';
+        const idx = tokens.length;
+        tokens.push(
+          '<a href="' + escapeHtml(unescapedUrl) + '"' + attrs + '>' + formattedLabel + '</a>'
+        );
+        return '\u0000TOK' + idx + '\u0000';
       }
-      const isExternal = /^https?:\/\//i.test(unescapedUrl);
-      const attrs = isExternal ? ' target="_blank" rel="noopener noreferrer"' : '';
-      const idx = tokens.length;
-      tokens.push('<a href="' + escapeHtml(unescapedUrl) + '"' + attrs + '>' + formattedLabel + '</a>');
-      return '\u0000TOK' + idx + '\u0000';
-    });
+    );
 
-    // 3. Bold + Italic, Bold, Italic, Strikethrough on remaining text
+    // 3. Bold + Italic, Bold, Italic, Strikethrough
     text = applyInlineEmphasis(text);
 
-    // 4. Restore protected inline code and anchor tokens (nested code inside link labels too)
+    // 4. Restore protected tokens
     for (let pass = 0; pass < 2; pass += 1) {
       text = text.replace(/\u0000TOK(\d+)\u0000/g, function (_m, idx) {
         return tokens[Number(idx)] || '';
@@ -415,7 +921,6 @@
     while (i < lines.length) {
       const line = lines[i];
 
-      // Blank line
       if (/^\s*$/.test(line)) {
         i += 1;
         continue;
@@ -434,7 +939,7 @@
           codeLines.push(lines[i]);
           i += 1;
         }
-        if (i < lines.length) i += 1; // skip closing fence
+        if (i < lines.length) i += 1;
         const escapedCode = escapeHtml(codeLines.join('\n'));
         html.push(
           '<div class="md-code-block">' +
@@ -445,7 +950,7 @@
         continue;
       }
 
-      // Skip standalone HTML comments (single-line or multi-line) outside code blocks
+      // Skip standalone HTML comments outside code blocks
       const commentEnd = findStandaloneCommentEnd(i);
       if (commentEnd !== -1) {
         i = commentEnd + 1;
@@ -459,7 +964,7 @@
         continue;
       }
 
-      // Heading (# to ######)
+      // Heading
       const headingMatch = line.match(/^(#{1,6})\s+(.+?)\s*#*$/);
       if (headingMatch) {
         const level = headingMatch[1].length;
@@ -469,9 +974,14 @@
           .replace(/[^a-z0-9]+/g, '-')
           .replace(/^-|-$/g, '');
         html.push(
-          '<h' + level + (slug ? ' id="' + escapeHtml(slug) + '"' : '') + '>' +
+          '<h' +
+            level +
+            (slug ? ' id="' + escapeHtml(slug) + '"' : '') +
+            '>' +
             renderInlineMarkdown(content) +
-          '</h' + level + '>'
+            '</h' +
+            level +
+            '>'
         );
         i += 1;
         continue;
@@ -490,7 +1000,8 @@
         let tableHtml = '<div class="md-table-wrap"><table><thead><tr>';
         headers.forEach(function (cell, colIdx) {
           const align = aligns[colIdx] || 'left';
-          tableHtml += '<th style="text-align:' + align + '">' + renderInlineMarkdown(cell) + '</th>';
+          tableHtml +=
+            '<th style="text-align:' + align + '">' + renderInlineMarkdown(cell) + '</th>';
         });
         tableHtml += '</tr></thead><tbody>';
         rows.forEach(function (row) {
@@ -498,7 +1009,8 @@
           headers.forEach(function (_h, colIdx) {
             const align = aligns[colIdx] || 'left';
             const cell = row[colIdx] != null ? row[colIdx] : '';
-            tableHtml += '<td style="text-align:' + align + '">' + renderInlineMarkdown(cell) + '</td>';
+            tableHtml +=
+              '<td style="text-align:' + align + '">' + renderInlineMarkdown(cell) + '</td>';
           });
           tableHtml += '</tr>';
         });
@@ -518,7 +1030,7 @@
         continue;
       }
 
-      // Lists (unordered / ordered / nested)
+      // Lists
       const listMatch = line.match(/^(\s*)(?:([-*+])|(\d+)\.)\s+(.*)$/);
       if (listMatch) {
         const listResult = parseListBlock(lines, i);
@@ -536,7 +1048,6 @@
       if (paraLines.length > 0) {
         html.push('<p>' + renderInlineMarkdown(paraLines.join(' ')) + '</p>');
       } else {
-        // Fallback safety so index always advances
         html.push('<p>' + renderInlineMarkdown(lines[i]) + '</p>');
         i += 1;
       }
@@ -556,10 +1067,13 @@
     while (i < lines.length) {
       const line = lines[i];
       if (/^\s*$/.test(line)) {
-        // Peek ahead: if next non-blank line continues same-level list, keep going
         if (i + 1 < lines.length) {
           const nextMatch = lines[i + 1].match(/^(\s*)(?:([-*+])|(\d+)\.)\s+(.*)$/);
-          if (nextMatch && nextMatch[1].length >= baseIndent && Boolean(nextMatch[3]) === isOrdered) {
+          if (
+            nextMatch &&
+            nextMatch[1].length >= baseIndent &&
+            Boolean(nextMatch[3]) === isOrdered
+          ) {
             i += 1;
             continue;
           }
@@ -587,21 +1101,26 @@
         continue;
       }
 
-      let body = match[4];
+      const body = match[4];
       const taskMatch = body.match(/^\[( |x|X)\]\s+(.*)$/);
       let itemHtml = '';
       if (taskMatch) {
         const checked = taskMatch[1].toLowerCase() === 'x';
         itemHtml =
-          '<span class="md-task-check">' + (checked ? '[x]' : '[ ]') + '</span>' +
+          '<span class="md-task-check">' +
+          (checked ? '[x]' : '[ ]') +
+          '</span>' +
           renderInlineMarkdown(taskMatch[2]);
       } else {
         itemHtml = renderInlineMarkdown(body);
       }
 
       i += 1;
-      // Consume indented continuation lines belonging to this list item
-      while (i < lines.length && /^\s{2,}\S/.test(lines[i]) && !/^\s*(?:[-*+]|\d+\.)\s+/.test(lines[i])) {
+      while (
+        i < lines.length &&
+        /^\s{2,}\S/.test(lines[i]) &&
+        !/^\s*(?:[-*+]|\d+\.)\s+/.test(lines[i])
+      ) {
         itemHtml += ' ' + renderInlineMarkdown(lines[i].trim());
         i += 1;
       }
@@ -609,9 +1128,11 @@
       items.push(itemHtml);
     }
 
-    const inner = items.map(function (item) {
-      return '<li>' + item + '</li>';
-    }).join('');
+    const inner = items
+      .map(function (item) {
+        return '<li>' + item + '</li>';
+      })
+      .join('');
 
     return {
       html: '<' + tag + '>' + inner + '</' + tag + '>',
@@ -625,9 +1146,32 @@
   async function fetchKnowledgeFile(project, forceSync) {
     if (!project) return;
 
-    if (forceSync && persisted.mdOverrides[project.id] != null) {
-      delete persisted.mdOverrides[project.id];
+    const candidates = [project.knowledgeFile, project.knowledgeFallback].filter(Boolean);
+
+    if (forceSync && persisted.knowledgeOverrides[project.id] != null) {
+      delete persisted.knowledgeOverrides[project.id];
       saveState();
+      syncProjectSettingsToCloud(project.id);
+    }
+
+    if (candidates.length === 0) {
+      ui.knowledgeCache[project.id] = {
+        status: 'no_file',
+        content: '',
+        sourceUrl: '',
+      };
+      if (forceSync) {
+        ui.mdEditMode = false;
+        showToast('No remote knowledge.md configured for this project.');
+      }
+      if (
+        ui.route.view === 'project' &&
+        ui.route.projectId === project.id &&
+        ui.activeTab === 'knowledge'
+      ) {
+        render();
+      }
+      return;
     }
 
     ui.knowledgeCache[project.id] = {
@@ -636,11 +1180,14 @@
       sourceUrl: project.knowledgeFile || '',
     };
 
-    if (ui.route.view === 'project' && ui.route.projectId === project.id && ui.activeTab === 'knowledge') {
+    if (
+      ui.route.view === 'project' &&
+      ui.route.projectId === project.id &&
+      ui.activeTab === 'knowledge'
+    ) {
       render();
     }
 
-    const candidates = [project.knowledgeFile, project.knowledgeFallback].filter(Boolean);
     let loadedText = null;
     let usedUrl = project.knowledgeFile || '';
 
@@ -678,7 +1225,11 @@
       }
     }
 
-    if (ui.route.view === 'project' && ui.route.projectId === project.id && ui.activeTab === 'knowledge') {
+    if (
+      ui.route.view === 'project' &&
+      ui.route.projectId === project.id &&
+      ui.activeTab === 'knowledge'
+    ) {
       render();
     }
   }
@@ -689,27 +1240,43 @@
   function parseHash() {
     const rawHash = window.location.hash || '#/';
     const cleaned = rawHash.replace(/^#/, '');
+
     const projectMatch = cleaned.match(/^\/project\/([^/?#]+)/);
     if (projectMatch) {
       return {
         view: 'project',
+        trackId: null,
         projectId: decodeURIComponent(projectMatch[1]),
       };
     }
-    return { view: 'hub', projectId: null };
+
+    const trackMatch = cleaned.match(/^\/track\/([^/?#]+)/);
+    if (trackMatch) {
+      return {
+        view: 'track',
+        trackId: decodeURIComponent(trackMatch[1]),
+        projectId: null,
+      };
+    }
+
+    return { view: 'hub', trackId: null, projectId: null };
   }
 
   function onHashChange() {
     const nextRoute = parseHash();
-    const projectChanged =
-      nextRoute.view !== ui.route.view || nextRoute.projectId !== ui.route.projectId;
+    const routeChanged =
+      nextRoute.view !== ui.route.view ||
+      nextRoute.trackId !== ui.route.trackId ||
+      nextRoute.projectId !== ui.route.projectId;
 
     ui.route = nextRoute;
-    if (projectChanged) {
+    if (routeChanged) {
       ui.activeTab = 'checklist';
       ui.filter = 'all';
+      ui.readingFilter = 'all';
       ui.drawerOpen = false;
       ui.refDrawerOpen = false;
+      ui.essentialsOpen = false;
       ui.liveUrlEditorOpen = false;
       ui.mdEditMode = false;
     }
@@ -719,62 +1286,293 @@
   }
 
   /* ------------------------------------------------------------------------
-     Rendering: View 1 (Projects Hub)
+     Shared UI Components: Auth Control, Project Card, Reading Card, Modal
+     ------------------------------------------------------------------------ */
+  function renderAuthControl(compact) {
+    const syncMeta = getSyncBadgeMeta();
+    const btnSize = compact ? ' btn-sm' : '';
+
+    if (auth.user) {
+      const email = auth.user.email || 'signed_in';
+      return (
+        '<div class="auth-control">' +
+          '<span class="auth-email" title="' + escapeHtml(email) + '">' +
+            escapeHtml(email) +
+          '</span>' +
+          '<span class="sync-pill ' + syncMeta.cls + '" data-sync-badge="true">' +
+            '<span class="badge-dot"></span>' + escapeHtml(syncMeta.label) +
+          '</span>' +
+          '<button type="button" class="btn' + btnSize + '" data-action="sign-out">sign_out</button>' +
+        '</div>'
+      );
+    }
+
+    return (
+      '<div class="auth-control">' +
+        '<span class="sync-pill ' + syncMeta.cls + '" data-sync-badge="true">' +
+          '<span class="badge-dot"></span>' + escapeHtml(syncMeta.label) +
+        '</span>' +
+        '<button type="button" class="btn btn-accent' + btnSize + '" data-action="open-auth-modal">sign_in</button>' +
+      '</div>'
+    );
+  }
+
+  function renderProjectListCard(project) {
+    const stats = getProjectStats(project);
+    const liveUrl = persisted.liveUrls[project.id] || '';
+
+    const liveIndicatorHtml = liveUrl
+      ? '<a class="live-pill live-pill-active" href="' +
+          escapeHtml(liveUrl) +
+          '" target="_blank" rel="noopener noreferrer" data-stop-card="true" title="' +
+          escapeHtml(liveUrl) +
+          '">' +
+          '<span class="badge-dot"></span>↗ ' +
+          escapeHtml(formatDisplayHost(liveUrl)) +
+        '</a>'
+      : '<span class="live-pill">live_url: pending</span>';
+
+    const minPathBadge = project.isMinimumPath
+      ? '<span class="badge badge-min-path" title="Included in the 6-project minimum path">min_path</span>'
+      : '';
+
+    return (
+      '<article class="project-card" role="link" tabindex="0" data-open-project="' +
+        escapeHtml(project.id) +
+        '">' +
+        '<div class="project-card-top">' +
+          '<div class="project-card-heading">' +
+            '<span class="project-index">' + escapeHtml(project.index || '') + '</span>' +
+            '<h2 class="project-title">' + escapeHtml(project.title || project.id) + '</h2>' +
+          '</div>' +
+          '<div class="project-card-badges">' +
+            minPathBadge +
+            '<span class="badge badge-' + escapeHtml(stats.effectiveStatus) + '">' +
+              '<span class="badge-dot"></span>' + escapeHtml(stats.effectiveStatus) +
+            '</span>' +
+          '</div>' +
+        '</div>' +
+        (project.summary
+          ? '<p class="project-summary">' + escapeHtml(project.summary) + '</p>'
+          : '') +
+        '<div class="project-card-footer">' +
+          '<div class="project-progress-group">' +
+            '<div class="progress-track" aria-hidden="true">' +
+              '<div class="progress-fill" style="width:' + stats.pct + '%"></div>' +
+            '</div>' +
+            '<span class="project-progress-text">' +
+              '<span class="project-progress-pct">' + stats.pct + '%</span> · ' +
+              stats.done + '/' + stats.total + ' tasks' +
+            '</span>' +
+          '</div>' +
+          '<div class="project-meta-right">' +
+            (project.duration
+              ? '<span class="project-duration">' + escapeHtml(project.duration) + '</span>'
+              : '') +
+            liveIndicatorHtml +
+          '</div>' +
+        '</div>' +
+      '</article>'
+    );
+  }
+
+  function renderReadingItemCard(item) {
+    if (!item) return '';
+    const isRead = Boolean(persisted.checkedReadings[item.id]);
+    const tags = Array.isArray(item.tags) ? item.tags : [];
+    const extraLinks = Array.isArray(item.extraLinks) ? item.extraLinks : [];
+
+    const badgesHtml =
+      (item.mustRead
+        ? '<span class="badge badge-must-read">★ must_read</span>'
+        : '') +
+      tags
+        .map(function (tag) {
+          return '<span class="tag-pill">' + escapeHtml(tag) + '</span>';
+        })
+        .join('');
+
+    const hasSafeUrl = item.url && isSafeHref(item.url);
+    const titleHtml = hasSafeUrl
+      ? '<a class="reading-title-link" href="' +
+          escapeHtml(item.url) +
+          '" target="_blank" rel="noopener noreferrer">' +
+          escapeHtml(item.title || item.url) +
+          '<span class="reading-link-arrow" aria-hidden="true">↗</span>' +
+        '</a>'
+      : '<span class="reading-title-plain">' + escapeHtml(item.title || '') + '</span>';
+
+    const validExtras = extraLinks.filter(function (link) {
+      return link && link.url && isSafeHref(link.url);
+    });
+
+    const extraLinksHtml =
+      validExtras.length > 0
+        ? '<div class="reading-extra-links">' +
+            validExtras
+              .map(function (link) {
+                return (
+                  '<a class="reading-extra-pill" href="' +
+                    escapeHtml(link.url) +
+                    '" target="_blank" rel="noopener noreferrer">↗ ' +
+                    escapeHtml(link.label || formatDisplayHost(link.url)) +
+                  '</a>'
+                );
+              })
+              .join('') +
+          '</div>'
+        : '';
+
+    return (
+      '<article class="reading-card' + (isRead ? ' is-read' : '') + '">' +
+        '<label class="reading-checkbox-label" aria-label="Mark ' +
+          escapeHtml(item.title || 'reading') +
+          ' as read">' +
+          '<span class="task-checkbox-wrap">' +
+            '<input type="checkbox" class="task-checkbox-native" ' +
+              'data-toggle-reading="' + escapeHtml(item.id) + '"' +
+              (isRead ? ' checked' : '') + ' />' +
+            '<span class="task-checkbox-box">' + (isRead ? CHECK_ICON_SVG : '') + '</span>' +
+          '</span>' +
+        '</label>' +
+        '<div class="reading-body">' +
+          (badgesHtml ? '<div class="reading-meta-row">' + badgesHtml + '</div>' : '') +
+          '<div>' + titleHtml + '</div>' +
+          extraLinksHtml +
+          (item.note
+            ? '<p class="reading-note">' + formatResourceString(item.note) + '</p>'
+            : '') +
+        '</div>' +
+      '</article>'
+    );
+  }
+
+  function renderAuthModal() {
+    const portal = document.getElementById('modal-root');
+    if (!portal) return;
+
+    if (!auth.modalOpen) {
+      portal.innerHTML = '';
+      return;
+    }
+
+    const sync = getSupabaseSync();
+    const available = Boolean(sync && typeof sync.isAvailable === 'function' && sync.isAvailable());
+    const isSignUp = auth.modalMode === 'sign_up';
+
+    const alertHtml = auth.modalError
+      ? '<div class="modal-alert modal-alert-error" role="alert">' +
+          escapeHtml(auth.modalError) +
+        '</div>'
+      : auth.modalSuccess
+        ? '<div class="modal-alert modal-alert-success" role="status">' +
+            escapeHtml(auth.modalSuccess) +
+          '</div>'
+        : !available
+          ? '<div class="modal-alert">Supabase client is currently unavailable (offline or SDK blocked). Your progress still saves safely in localStorage.</div>'
+          : '';
+
+    portal.innerHTML =
+      '<div class="modal-backdrop" data-modal-backdrop="true">' +
+        '<div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">' +
+          '<div class="modal-header">' +
+            '<div>' +
+              '<h2 id="auth-modal-title" class="modal-title">' +
+                (isSignUp ? 'create_account' : 'sign_in') +
+              '</h2>' +
+              '<p class="modal-subtitle">' +
+                'Sync checklist progress, reading lists, notes &amp; live URLs across devices.' +
+              '</p>' +
+            '</div>' +
+            '<button type="button" class="btn btn-sm btn-ghost" data-action="close-auth-modal" aria-label="Close modal">✕</button>' +
+          '</div>' +
+          '<div class="mode-tabs modal-mode-tabs" role="tablist" aria-label="Auth mode">' +
+            '<button type="button" role="tab" class="mode-tab" ' +
+              'aria-selected="' + String(!isSignUp) + '" data-auth-mode="sign_in">sign_in</button>' +
+            '<button type="button" role="tab" class="mode-tab" ' +
+              'aria-selected="' + String(isSignUp) + '" data-auth-mode="sign_up">sign_up</button>' +
+          '</div>' +
+          '<form id="auth-form" class="modal-form" novalidate>' +
+            alertHtml +
+            '<div class="modal-field">' +
+              '<label for="auth-email" class="modal-label">email</label>' +
+              '<input id="auth-email" class="modal-input" type="email" autocomplete="email" ' +
+                'placeholder="you@domain.com" value="' + escapeHtml(auth.emailDraft) + '" />' +
+            '</div>' +
+            '<div class="modal-field">' +
+              '<label for="auth-password" class="modal-label">password</label>' +
+              '<input id="auth-password" class="modal-input" type="password" ' +
+                'autocomplete="' + (isSignUp ? 'new-password' : 'current-password') + '" ' +
+                'placeholder="minimum 6 characters" />' +
+            '</div>' +
+            '<div class="modal-footer">' +
+              '<button type="button" class="btn" data-action="close-auth-modal">cancel</button>' +
+              '<button type="submit" class="btn btn-accent"' +
+                (auth.modalBusy || !available ? ' disabled' : '') + '>' +
+                (auth.modalBusy
+                  ? 'working...'
+                  : isSignUp
+                    ? 'create_account'
+                    : 'sign_in') +
+              '</button>' +
+            '</div>' +
+          '</form>' +
+        '</div>' +
+      '</div>';
+  }
+
+  /* ------------------------------------------------------------------------
+     View 1: Core Tracks Hub (#/)
      ------------------------------------------------------------------------ */
   function renderHub(data) {
-    const projects = Array.isArray(data.projects) ? data.projects : [];
+    const tracks = getTracks(data);
+    let totalProjects = 0;
     let totalTasks = 0;
     let doneTasks = 0;
-    let deployedCount = 0;
-    let activeCount = 0;
+    let totalReadings = 0;
+    let doneReadings = 0;
 
-    const projectCardsHtml = projects
-      .map(function (project) {
-        const stats = getProjectStats(project);
-        totalTasks += stats.total;
-        doneTasks += stats.done;
-
-        const liveUrl = persisted.liveUrls[project.id] || '';
-        if (liveUrl) deployedCount += 1;
-        if (stats.effectiveStatus === 'in_progress') activeCount += 1;
-
-        const liveIndicatorHtml = liveUrl
-          ? '<a class="live-pill live-pill-active" href="' + escapeHtml(liveUrl) +
-              '" target="_blank" rel="noopener noreferrer" data-stop-card="true" title="' +
-              escapeHtml(liveUrl) + '">' +
-              '<span class="badge-dot"></span>↗ ' + escapeHtml(formatDisplayHost(liveUrl)) +
-            '</a>'
-          : '<span class="live-pill">live_url: pending</span>';
+    const trackCardsHtml = tracks
+      .map(function (track) {
+        const ts = getTrackStats(data, track);
+        totalProjects += ts.projectCount;
+        totalTasks += ts.totalTasks;
+        doneTasks += ts.doneTasks;
+        totalReadings += ts.totalReadings;
+        doneReadings += ts.doneReadings;
 
         return (
-          '<article class="project-card" role="link" tabindex="0" data-open-project="' + escapeHtml(project.id) + '">' +
-            '<div class="project-card-top">' +
-              '<div class="project-card-heading">' +
-                '<span class="project-index">' + escapeHtml(project.index || '') + '</span>' +
-                '<h2 class="project-title">' + escapeHtml(project.title || project.id) + '</h2>' +
-              '</div>' +
-              '<span class="badge badge-' + escapeHtml(stats.effectiveStatus) + '">' +
-                '<span class="badge-dot"></span>' + escapeHtml(stats.effectiveStatus) +
-              '</span>' +
-            '</div>' +
-            (project.summary
-              ? '<p class="project-summary">' + escapeHtml(project.summary) + '</p>'
-              : '') +
-            '<div class="project-card-footer">' +
-              '<div class="project-progress-group">' +
-                '<div class="progress-track" aria-hidden="true">' +
-                  '<div class="progress-fill" style="width:' + stats.pct + '%"></div>' +
+          '<article class="track-card" role="link" tabindex="0" data-open-track="' +
+            escapeHtml(track.id) +
+            '">' +
+            '<div>' +
+              '<div class="track-card-top">' +
+                '<div class="track-card-heading">' +
+                  '<span class="project-index">' + escapeHtml(track.index || '') + '</span>' +
+                  '<h2 class="track-card-title">' + escapeHtml(track.title || track.id) + '</h2>' +
                 '</div>' +
-                '<span class="project-progress-text">' +
-                  '<span class="project-progress-pct">' + stats.pct + '%</span> · ' +
-                  stats.done + '/' + stats.total + ' tasks' +
-                '</span>' +
-              '</div>' +
-              '<div class="project-meta-right">' +
-                (project.duration
-                  ? '<span class="project-duration">' + escapeHtml(project.duration) + '</span>'
+                (track.badge
+                  ? '<span class="badge">' + escapeHtml(track.badge) + '</span>'
                   : '') +
-                liveIndicatorHtml +
+              '</div>' +
+              (track.tagline
+                ? '<p class="track-card-tagline">' + escapeHtml(track.tagline) + '</p>'
+                : '') +
+            '</div>' +
+            '<div class="track-card-progress">' +
+              '<div class="track-progress-row">' +
+                '<span><span class="project-progress-pct">' + ts.taskPct + '%</span> · ' +
+                  ts.doneTasks + '/' + ts.totalTasks + ' tasks</span>' +
+                '<span>' + ts.doneReadings + '/' + ts.totalReadings + ' readings</span>' +
+              '</div>' +
+              '<div class="progress-track" aria-hidden="true">' +
+                '<div class="progress-fill" style="width:' + ts.taskPct + '%"></div>' +
+              '</div>' +
+              '<div class="track-card-footer">' +
+                '<span class="badge badge-' + escapeHtml(ts.effectiveStatus) + '">' +
+                  '<span class="badge-dot"></span>' + escapeHtml(ts.effectiveStatus) +
+                '</span>' +
+                '<span class="track-cta">open_track →</span>' +
               '</div>' +
             '</div>' +
           '</article>'
@@ -790,21 +1588,25 @@
           '<div>' +
             '<h1 class="hub-brand-title">' +
               '<span class="hub-brand-prefix">~/</span>' +
-              escapeHtml(data.hubTitle || 'ai_eng_4months') +
+              escapeHtml(data.hubTitle || 'ai_eng_roadmap') +
             '</h1>' +
             '<p class="hub-brand-subtitle">' +
-              escapeHtml(data.hubSubtitle || '5 production AI engineering sprints · curriculum & system design hub') +
+              escapeHtml(
+                data.hubSubtitle ||
+                  'Two core engineering tracks · interactive checklists, verified reading lists & system design notes'
+              ) +
             '</p>' +
           '</div>' +
           '<div class="hub-actions">' +
+            renderAuthControl(false) +
             '<button type="button" class="btn" data-action="export-json">export_json</button>' +
             '<button type="button" class="btn" data-action="import-json">import_json</button>' +
           '</div>' +
         '</header>' +
-        '<section class="hub-stats-bar" aria-label="Portfolio summary">' +
+        '<section class="hub-stats-bar" aria-label="Roadmap summary">' +
           '<div class="stat-card">' +
-            '<div class="stat-label">projects</div>' +
-            '<div class="stat-value">' + projects.length + ' total</div>' +
+            '<div class="stat-label">core_tracks</div>' +
+            '<div class="stat-value">' + tracks.length + ' tracks · ' + totalProjects + ' projects</div>' +
           '</div>' +
           '<div class="stat-card">' +
             '<div class="stat-label">overall_progress</div>' +
@@ -815,23 +1617,163 @@
             '<div class="stat-value">' + doneTasks + '/' + totalTasks + '</div>' +
           '</div>' +
           '<div class="stat-card">' +
-            '<div class="stat-label">deployed / active</div>' +
-            '<div class="stat-value">' + deployedCount + ' live · ' + activeCount + ' active</div>' +
+            '<div class="stat-label">readings_done</div>' +
+            '<div class="stat-value">' + doneReadings + '/' + totalReadings + '</div>' +
           '</div>' +
         '</section>' +
         '<div class="hub-section-header">' +
-          '<span>execution_roadmap</span>' +
-          '<span>click any project to open workspace</span>' +
+          '<span>core_tracks</span>' +
+          '<span>select a track to open projects</span>' +
         '</div>' +
-        '<section class="project-list" aria-label="AI Engineering Projects">' +
-          projectCardsHtml +
+        '<section class="track-grid" aria-label="Core Engineering Tracks">' +
+          trackCardsHtml +
         '</section>' +
       '</main>'
     );
   }
 
   /* ------------------------------------------------------------------------
-     Rendering: View 2 (Dedicated Project Page)
+     View 2: Track Listing View (#/track/<track-id>)
+     ------------------------------------------------------------------------ */
+  function renderTrackView(data, trackId) {
+    const track = getTrackById(data, trackId);
+
+    if (!track) {
+      return (
+        '<main class="hub-container">' +
+          '<div class="empty-state-card">' +
+            '<h1 class="empty-state-title">track_not_found: ' + escapeHtml(trackId) + '</h1>' +
+            '<p class="empty-state-desc">This track route does not match any track in PORTFOLIO_DATA.</p>' +
+            '<div class="empty-state-actions">' +
+              '<a class="btn btn-accent" href="#/">← all_tracks</a>' +
+            '</div>' +
+          '</div>' +
+        '</main>'
+      );
+    }
+
+    const projects = getTrackProjects(data, track.id);
+    const ts = getTrackStats(data, track);
+    const essentials = getTrackEssentialReadings(track);
+    const essStats = getReadingStats(essentials);
+
+    // Group by Phase when track is agentic-ai or has multiple distinct phaseGroupIds
+    const groupMap = new Map();
+    for (const project of projects) {
+      const gid = project.phaseGroupId || 'default';
+      if (!groupMap.has(gid)) {
+        groupMap.set(gid, {
+          id: gid,
+          title: project.phaseGroupTitle || 'Projects',
+          order: typeof project.phaseGroupOrder === 'number' ? project.phaseGroupOrder : 99,
+          projects: [],
+        });
+      }
+      groupMap.get(gid).projects.push(project);
+    }
+
+    const orderedGroups = Array.from(groupMap.values()).sort(function (a, b) {
+      return a.order - b.order;
+    });
+
+    const usePhaseGrouping = track.id === 'agentic-ai' || orderedGroups.length > 1;
+
+    let projectListHtml = '';
+    if (projects.length === 0) {
+      projectListHtml =
+        '<div class="empty-state-card">' +
+          '<div class="empty-state-title">No projects configured for this track yet.</div>' +
+        '</div>';
+    } else if (usePhaseGrouping) {
+      projectListHtml = orderedGroups
+        .map(function (group) {
+          return (
+            '<section class="phase-section" aria-label="' + escapeHtml(group.title) + '">' +
+              '<div class="phase-section-header">' +
+                '<h2 class="phase-section-title">' + escapeHtml(group.title) + '</h2>' +
+                '<span class="phase-section-count">' +
+                  group.projects.length +
+                  (group.projects.length === 1 ? ' project' : ' projects') +
+                '</span>' +
+              '</div>' +
+              '<div class="project-list">' +
+                group.projects.map(renderProjectListCard).join('') +
+              '</div>' +
+            '</section>'
+          );
+        })
+        .join('');
+    } else {
+      projectListHtml =
+        '<div class="hub-section-header">' +
+          '<span>execution_roadmap</span>' +
+          '<span>click any project to open workspace</span>' +
+        '</div>' +
+        '<section class="project-list" aria-label="' + escapeHtml(track.title) + ' Projects">' +
+          projects.map(renderProjectListCard).join('') +
+        '</section>';
+    }
+
+    const essentialsDrawerHtml =
+      essentials.length > 0
+        ? '<details class="track-essentials-drawer" data-essentials-drawer="true"' +
+            (ui.essentialsOpen ? ' open' : '') + '>' +
+            '<summary class="track-essentials-summary">' +
+              '<span class="track-essentials-left">' +
+                '<span class="track-essentials-star" aria-hidden="true">★</span>' +
+                '<span>track_essentials: ' + essentials.length + ' foundational readings</span>' +
+              '</span>' +
+              '<span class="track-essentials-right">' +
+                '<span class="badge">' + essStats.done + '/' + essStats.total + ' read</span>' +
+                '<span class="track-essentials-chevron" aria-hidden="true">▸</span>' +
+              '</span>' +
+            '</summary>' +
+            '<div class="track-essentials-body">' +
+              essentials.map(renderReadingItemCard).join('') +
+            '</div>' +
+          '</details>'
+        : '';
+
+    return (
+      '<main class="hub-container">' +
+        '<div class="track-topbar">' +
+          '<a class="btn" href="#/">← all_tracks</a>' +
+          '<div class="hub-actions">' +
+            renderAuthControl(false) +
+            '<button type="button" class="btn" data-action="export-json">export_json</button>' +
+            '<button type="button" class="btn" data-action="import-json">import_json</button>' +
+          '</div>' +
+        '</div>' +
+        '<section class="track-hero-card">' +
+          '<div class="track-hero-top">' +
+            '<h1 class="track-hero-title">' +
+              '<span class="project-index">' + escapeHtml(track.index || '') + '</span>' +
+              '<span>' + escapeHtml(track.title) + '</span>' +
+            '</h1>' +
+            (track.badge ? '<span class="badge">' + escapeHtml(track.badge) + '</span>' : '') +
+          '</div>' +
+          (track.tagline
+            ? '<p class="track-hero-tagline">' + escapeHtml(track.tagline) + '</p>'
+            : '') +
+          '<div class="track-hero-metrics">' +
+            '<span>' +
+              '<span class="project-progress-pct">' + ts.taskPct + '%</span> · ' +
+              ts.doneTasks + '/' + ts.totalTasks + ' tasks' +
+            '</span>' +
+            '<span>' + ts.doneReadings + '/' + ts.totalReadings + ' readings</span>' +
+          '</div>' +
+          '<div class="progress-track" aria-hidden="true">' +
+            '<div class="progress-fill" style="width:' + ts.taskPct + '%"></div>' +
+          '</div>' +
+        '</section>' +
+        projectListHtml +
+        essentialsDrawerHtml +
+      '</main>'
+    );
+  }
+
+  /* ------------------------------------------------------------------------
+     View 3: Dedicated Project Page (#/project/<project-id>)
      ------------------------------------------------------------------------ */
   function renderProjectPage(data, projectId) {
     const projects = Array.isArray(data.projects) ? data.projects : [];
@@ -844,20 +1786,32 @@
         '<main class="hub-container">' +
           '<div class="empty-state-card">' +
             '<h1 class="empty-state-title">project_not_found: ' + escapeHtml(projectId) + '</h1>' +
-            '<p class="empty-state-desc">This project route does not match any sprint in PORTFOLIO_DATA.</p>' +
+            '<p class="empty-state-desc">This project route does not match any project in PORTFOLIO_DATA.</p>' +
             '<div class="empty-state-actions">' +
-              '<a class="btn btn-accent" href="#/">← all_projects</a>' +
+              '<a class="btn btn-accent" href="#/">← all_tracks</a>' +
             '</div>' +
           '</div>' +
         '</main>'
       );
     }
 
+    const trackId = project.trackId || 'ai-engineering';
+    const track = getTrackById(data, trackId);
+    const backHref = '#/track/' + encodeURIComponent(trackId);
+    const backLabel = '← ' + ((track && track.shortTitle) || trackId);
+
+    const readingItems = getProjectReadingList(project);
+    const readingStats = getReadingStats(readingItems);
+
     const liveUrl = persisted.liveUrls[project.id] || '';
     const liveBadgeHtml = liveUrl
-      ? '<a class="live-pill live-pill-active" href="' + escapeHtml(liveUrl) +
-          '" target="_blank" rel="noopener noreferrer" title="' + escapeHtml(liveUrl) + '">' +
-          '<span class="badge-dot"></span>↗ ' + escapeHtml(formatDisplayHost(liveUrl)) +
+      ? '<a class="live-pill live-pill-active" href="' +
+          escapeHtml(liveUrl) +
+          '" target="_blank" rel="noopener noreferrer" title="' +
+          escapeHtml(liveUrl) +
+          '">' +
+          '<span class="badge-dot"></span>↗ ' +
+          escapeHtml(formatDisplayHost(liveUrl)) +
         '</a>'
       : '<span class="live-pill">live_url: pending</span>';
 
@@ -882,11 +1836,16 @@
           '<div class="topbar-left">' +
             (showMenuBtn
               ? '<button type="button" class="mobile-menu-btn" data-action="toggle-drawer" ' +
-                  'aria-label="Open Phase and Day navigation" aria-expanded="' + String(ui.drawerOpen) + '">' +
+                  'aria-label="Open Phase and Day navigation" aria-expanded="' +
+                  String(ui.drawerOpen) +
+                  '">' +
                   MENU_ICON_SVG +
                 '</button>'
               : '') +
-            '<a class="btn back-btn" href="#/">← all_projects</a>' +
+            '<div class="topbar-nav-group">' +
+              '<a class="btn back-btn" href="' + backHref + '">' + escapeHtml(backLabel) + '</a>' +
+              '<a class="btn btn-ghost btn-sm" href="#/" title="Back to Core Tracks Hub">all_tracks</a>' +
+            '</div>' +
             '<span class="topbar-divider" aria-hidden="true"></span>' +
             '<div class="topbar-project-meta">' +
               '<span class="topbar-project-title" title="' + escapeHtml(project.title) + '">' +
@@ -902,6 +1861,7 @@
             '</div>' +
           '</div>' +
           '<div class="topbar-right">' +
+            renderAuthControl(true) +
             '<div class="topbar-sync-btns">' +
               '<button type="button" class="btn btn-sm" data-action="export-json" title="Export progress JSON">export</button>' +
               '<button type="button" class="btn btn-sm" data-action="import-json" title="Import progress JSON">import</button>' +
@@ -911,6 +1871,11 @@
                 'aria-selected="' + String(ui.activeTab === 'checklist') + '" ' +
                 'data-switch-tab="checklist">checklist</button>' +
               '<button type="button" role="tab" class="mode-tab" ' +
+                'aria-selected="' + String(ui.activeTab === 'reading') + '" ' +
+                'data-switch-tab="reading">reading_list' +
+                '<span class="mode-tab-count">(' + readingStats.done + '/' + readingStats.total + ')</span>' +
+              '</button>' +
+              '<button type="button" role="tab" class="mode-tab" ' +
                 'aria-selected="' + String(ui.activeTab === 'knowledge') + '" ' +
                 'data-switch-tab="knowledge">knowledge.md</button>' +
             '</div>' +
@@ -919,10 +1884,14 @@
         liveEditorHtml +
       '</header>';
 
-    const bodyHtml =
-      ui.activeTab === 'knowledge'
-        ? renderKnowledgeTab(project)
-        : renderChecklistTab(project);
+    let bodyHtml = '';
+    if (ui.activeTab === 'reading') {
+      bodyHtml = renderReadingTab(project, readingItems, readingStats);
+    } else if (ui.activeTab === 'knowledge') {
+      bodyHtml = renderKnowledgeTab(project);
+    } else {
+      bodyHtml = renderChecklistTab(project, backHref, backLabel);
+    }
 
     return '<div class="project-shell">' + topbarHtml + bodyHtml + '</div>';
   }
@@ -930,7 +1899,7 @@
   /* ------------------------------------------------------------------------
      Tab 1: Curriculum Checklist View
      ------------------------------------------------------------------------ */
-  function renderChecklistTab(project) {
+  function renderChecklistTab(project, backHref, backLabel) {
     const projectStats = getProjectStats(project);
     const dayEntries = getProjectDays(project);
     const selectedEntry = getSelectedDayEntry(project);
@@ -943,7 +1912,7 @@
         '<div class="empty-state-card" style="padding:18px 14px;text-align:left;">' +
           '<div class="empty-state-title" style="font-size:12px;">upcoming_sprint</div>' +
           '<p class="empty-state-desc" style="margin:0;font-size:11px;">' +
-            'Phases &amp; daily tasks will appear here once this sprint starts.' +
+            'Phases &amp; milestones will appear here once this sprint starts.' +
           '</p>' +
         '</div>';
     } else {
@@ -1013,14 +1982,17 @@
           '</span>' +
           '<h1 class="empty-state-title">' + escapeHtml(project.title) + '</h1>' +
           '<p class="empty-state-desc">' +
-            escapeHtml(project.summary || 'Curriculum checklist has not been populated for this sprint yet (0/0 tasks).') +
+            escapeHtml(
+              project.summary ||
+                'Curriculum checklist has not been populated for this sprint yet (0/0 tasks).'
+            ) +
           '</p>' +
           '<p class="empty-state-desc">' +
-            'You can already configure a live deployment URL above or open <strong>knowledge.md</strong> to take architecture notes.' +
+            'You can configure a live deployment URL above, explore <strong>reading_list</strong>, or open <strong>knowledge.md</strong> to take architecture notes.' +
           '</p>' +
           '<div class="empty-state-actions">' +
             '<button type="button" class="btn btn-accent" data-switch-tab="knowledge">open knowledge.md</button>' +
-            '<a class="btn" href="#/">← all_projects</a>' +
+            '<a class="btn" href="' + backHref + '">' + escapeHtml(backLabel) + '</a>' +
           '</div>' +
         '</div>';
     } else {
@@ -1030,12 +2002,12 @@
       const tasks = Array.isArray(day.tasks) ? day.tasks : [];
 
       const todoCount = tasks.filter(function (t) {
-        return !persisted.checked[t.id];
+        return !persisted.checkedTasks[t.id];
       }).length;
       const doneCount = tasks.length - todoCount;
 
       const filteredTasks = tasks.filter(function (task) {
-        const isDone = Boolean(persisted.checked[task.id]);
+        const isDone = Boolean(persisted.checkedTasks[task.id]);
         if (ui.filter === 'todo') return !isDone;
         if (ui.filter === 'done') return isDone;
         return true;
@@ -1049,12 +2021,12 @@
                   ? 'All tasks for ' + escapeHtml(day.label) + ' are complete.'
                   : ui.filter === 'done'
                     ? 'No completed tasks in ' + escapeHtml(day.label) + ' yet.'
-                    : 'No tasks defined for this day.') +
+                    : 'No tasks defined for this section.') +
               '</div>' +
             '</div>'
           : filteredTasks
               .map(function (task) {
-                const isChecked = Boolean(persisted.checked[task.id]);
+                const isChecked = Boolean(persisted.checkedTasks[task.id]);
                 return (
                   '<label class="task-item' + (isChecked ? ' is-checked' : '') + '">' +
                     '<span class="task-checkbox-wrap">' +
@@ -1153,14 +2125,17 @@
       // Per-Day Notes Scratchpad
       const noteKey = getNoteKey(project.id, day.id);
       const noteValue = persisted.notes[noteKey] || '';
+      const savedLabel = auth.user ? 'synced to cloud' : 'saved locally';
 
       const notesHtml =
         '<section class="notes-card">' +
           '<div class="notes-header">' +
-            '<label for="day-notes-textarea" class="notes-title">notes_scratchpad · ' + escapeHtml(day.label) + '</label>' +
+            '<label for="day-notes-textarea" class="notes-title">notes_scratchpad · ' +
+              escapeHtml(day.label) +
+            '</label>' +
             '<div class="notes-meta">' +
               '<span id="notes-save-status" class="notes-saved-badge">' +
-                (noteValue ? 'saved locally' : 'auto-save ready') +
+                (noteValue ? savedLabel : 'auto-save ready') +
               '</span>' +
               (noteValue
                 ? '<button type="button" class="btn btn-sm btn-ghost" data-action="clear-day-note">clear</button>'
@@ -1180,17 +2155,22 @@
         return entry.day.id === day.id;
       });
       const prevEntry = currentIdx > 0 ? dayEntries[currentIdx - 1] : null;
-      const nextEntry = currentIdx >= 0 && currentIdx < dayEntries.length - 1 ? dayEntries[currentIdx + 1] : null;
+      const nextEntry =
+        currentIdx >= 0 && currentIdx < dayEntries.length - 1 ? dayEntries[currentIdx + 1] : null;
 
       const pagerHtml =
         '<div class="day-pager">' +
           (prevEntry
-            ? '<button type="button" class="btn" data-select-day="' + escapeHtml(prevEntry.day.id) + '">' +
+            ? '<button type="button" class="btn" data-select-day="' +
+                escapeHtml(prevEntry.day.id) +
+                '">' +
                 '← ' + escapeHtml(prevEntry.day.label) +
               '</button>'
             : '<span></span>') +
           (nextEntry
-            ? '<button type="button" class="btn btn-accent" data-select-day="' + escapeHtml(nextEntry.day.id) + '">' +
+            ? '<button type="button" class="btn btn-accent" data-select-day="' +
+                escapeHtml(nextEntry.day.id) +
+                '">' +
                 escapeHtml(nextEntry.day.label) + ' →' +
               '</button>'
             : '<span></span>') +
@@ -1254,6 +2234,118 @@
     );
   }
 
+  /* ------------------------------------------------------------------------
+     Tab 2: Reading List View (Dedicated inside Project Page ONLY)
+     ------------------------------------------------------------------------ */
+  function renderReadingTab(project, readingItems, readingStats) {
+    const items = Array.isArray(readingItems) ? readingItems : [];
+    const mustReadCount = items.filter(function (it) {
+      return Boolean(it && it.mustRead);
+    }).length;
+    const readCount = readingStats.done;
+    const unreadCount = items.length - readCount;
+
+    const filtered = items.filter(function (it) {
+      const isRead = Boolean(persisted.checkedReadings[it.id]);
+      if (ui.readingFilter === 'must_read') return Boolean(it.mustRead);
+      if (ui.readingFilter === 'unread') return !isRead;
+      if (ui.readingFilter === 'read') return isRead;
+      return true;
+    });
+
+    const sourceBadgeClass =
+      ui.readingSource === 'supabase_db' ? 'badge-source-db' : 'badge-source-local';
+    const sourceBadgeText =
+      ui.readingSource === 'supabase_db' ? 'source: supabase_db' : 'source: local_bundle';
+
+    let listHtml = '';
+    if (items.length === 0) {
+      listHtml =
+        '<div class="empty-state-card">' +
+          '<h2 class="empty-state-title">No reading_list items curated yet</h2>' +
+          '<p class="empty-state-desc">' +
+            'Curated papers, videos, and engineering blogs for <strong>' +
+            escapeHtml(project.shortTitle || project.title) +
+            '</strong> will appear here as this sprint opens.' +
+          '</p>' +
+          '<div class="empty-state-actions">' +
+            '<button type="button" class="btn btn-accent" data-switch-tab="checklist">← back to checklist</button>' +
+          '</div>' +
+        '</div>';
+    } else if (filtered.length === 0) {
+      listHtml =
+        '<div class="empty-state-card">' +
+          '<div class="empty-state-title">' +
+            (ui.readingFilter === 'must_read'
+              ? 'No must_read items tagged for this project.'
+              : ui.readingFilter === 'unread'
+                ? 'All readings for this project are marked read.'
+                : 'No readings marked read yet.') +
+          '</div>' +
+          '<div class="empty-state-actions">' +
+            '<button type="button" class="btn" data-reading-filter="all">show all (' + items.length + ')</button>' +
+          '</div>' +
+        '</div>';
+    } else {
+      listHtml =
+        '<section class="reading-list" aria-label="Project reading list">' +
+          filtered.map(renderReadingItemCard).join('') +
+        '</section>';
+    }
+
+    return (
+      '<main class="reading-container">' +
+        '<section class="reading-header-card">' +
+          '<div class="reading-header-top">' +
+            '<h1 class="reading-header-title">reading_list · ' +
+              escapeHtml(project.shortTitle || project.title) +
+            '</h1>' +
+            '<div class="reading-header-meta">' +
+              '<span><span class="project-progress-pct">' + readingStats.done + ' / ' + readingStats.total + '</span> read (' + readingStats.pct + '%)</span>' +
+              '<span class="badge ' + sourceBadgeClass + '">' +
+                '<span class="badge-dot"></span>' + sourceBadgeText +
+              '</span>' +
+            '</div>' +
+          '</div>' +
+          '<div class="progress-track" aria-hidden="true">' +
+            '<div class="progress-fill" style="width:' + readingStats.pct + '%"></div>' +
+          '</div>' +
+        '</section>' +
+        (items.length > 0
+          ? '<div class="reading-toolbar">' +
+              '<div class="filter-pills" role="group" aria-label="Filter reading list">' +
+                '<button type="button" class="filter-pill' +
+                  (ui.readingFilter === 'all' ? ' is-active' : '') +
+                  '" data-reading-filter="all">all <span class="filter-pill-count">' +
+                  items.length +
+                '</span></button>' +
+                '<button type="button" class="filter-pill' +
+                  (ui.readingFilter === 'must_read' ? ' is-active' : '') +
+                  '" data-reading-filter="must_read">must_read ★ <span class="filter-pill-count">' +
+                  mustReadCount +
+                '</span></button>' +
+                '<button type="button" class="filter-pill' +
+                  (ui.readingFilter === 'unread' ? ' is-active' : '') +
+                  '" data-reading-filter="unread">unread <span class="filter-pill-count">' +
+                  unreadCount +
+                '</span></button>' +
+                '<button type="button" class="filter-pill' +
+                  (ui.readingFilter === 'read' ? ' is-active' : '') +
+                  '" data-reading-filter="read">read <span class="filter-pill-count">' +
+                  readCount +
+                '</span></button>' +
+              '</div>' +
+            '</div>'
+          : '') +
+        listHtml +
+        '<div class="mobile-sync-bar">' +
+          '<button type="button" class="btn btn-sm" data-action="export-json">export_json</button>' +
+          '<button type="button" class="btn btn-sm" data-action="import-json">import_json</button>' +
+        '</div>' +
+      '</main>'
+    );
+  }
+
   function formatResourceString(raw) {
     const escaped = escapeHtml(raw);
     return escaped.replace(/(https?:\/\/[^\s<]+)/g, function (url) {
@@ -1262,38 +2354,50 @@
       return (
         '<a href="' + cleanUrl + '" target="_blank" rel="noopener noreferrer">' +
           cleanUrl +
-        '</a>' + trailing
+        '</a>' +
+        trailing
       );
     });
   }
 
   /* ------------------------------------------------------------------------
-     Tab 2: Knowledge.md Reader & Editor
+     Tab 3: Knowledge.md Reader & Editor
      ------------------------------------------------------------------------ */
   function renderKnowledgeTab(project) {
-    const hasOverride = persisted.mdOverrides[project.id] != null;
+    const hasOverride = persisted.knowledgeOverrides[project.id] != null;
     const cached = ui.knowledgeCache[project.id];
+    const hasConfiguredFile = Boolean(project.knowledgeFile || project.knowledgeFallback);
 
     // Trigger auto-fetch once if no local override and not yet fetched
     if (!hasOverride && (!cached || cached.status === 'idle')) {
-      setTimeout(function () {
-        fetchKnowledgeFile(project, false);
-      }, 0);
+      if (hasConfiguredFile) {
+        setTimeout(function () {
+          fetchKnowledgeFile(project, false);
+        }, 0);
+      } else {
+        ui.knowledgeCache[project.id] = { status: 'no_file', content: '', sourceUrl: '' };
+      }
     }
 
+    const latestCached = ui.knowledgeCache[project.id];
     const activeMarkdown = hasOverride
-      ? persisted.mdOverrides[project.id]
-      : cached && cached.status === 'loaded'
-        ? cached.content
+      ? persisted.knowledgeOverrides[project.id]
+      : latestCached && latestCached.status === 'loaded'
+        ? latestCached.content
         : '';
 
     let statusBadgeHtml = '<span id="knowledge-status-badge" class="badge">loading...</span>';
     if (hasOverride) {
-      statusBadgeHtml = '<span id="knowledge-status-badge" class="badge badge-in_progress"><span class="badge-dot"></span>local_edit</span>';
-    } else if (cached && cached.status === 'loaded') {
-      statusBadgeHtml = '<span id="knowledge-status-badge" class="badge badge-completed"><span class="badge-dot"></span>synced</span>';
-    } else if (cached && cached.status === 'missing') {
-      statusBadgeHtml = '<span id="knowledge-status-badge" class="badge badge-upcoming"><span class="badge-dot"></span>not_created_yet</span>';
+      statusBadgeHtml =
+        '<span id="knowledge-status-badge" class="badge badge-in_progress"><span class="badge-dot"></span>' +
+        (auth.user ? 'cloud_edit' : 'local_edit') +
+        '</span>';
+    } else if (latestCached && latestCached.status === 'loaded') {
+      statusBadgeHtml =
+        '<span id="knowledge-status-badge" class="badge badge-completed"><span class="badge-dot"></span>synced</span>';
+    } else if (latestCached && (latestCached.status === 'missing' || latestCached.status === 'no_file')) {
+      statusBadgeHtml =
+        '<span id="knowledge-status-badge" class="badge badge-upcoming"><span class="badge-dot"></span>not_created_yet</span>';
     }
 
     let surfaceHtml = '';
@@ -1301,7 +2405,9 @@
       surfaceHtml =
         '<div class="md-editor-wrap">' +
           '<div class="md-editor-hint">' +
-            '<span>Edits save automatically to localStorage. Click <strong>sync_file</strong> anytime to pull fresh disk/server copy.</span>' +
+            '<span>Edits save automatically' +
+              (auth.user ? ' to localStorage &amp; Supabase' : ' to localStorage') +
+              '. Click <strong>sync_file</strong> anytime to pull fresh disk/server copy.</span>' +
             '<span id="md-char-count">' + activeMarkdown.length + ' chars</span>' +
           '</div>' +
           '<textarea id="md-editor-textarea" class="md-editor-textarea" ' +
@@ -1309,22 +2415,33 @@
             escapeHtml(activeMarkdown) +
           '</textarea>' +
         '</div>';
-    } else if (!hasOverride && (!cached || cached.status === 'loading')) {
+    } else if (!hasOverride && (!latestCached || latestCached.status === 'loading')) {
       surfaceHtml =
         '<div class="empty-state-card">' +
-          '<div class="empty-state-title">Fetching ' + escapeHtml(project.knowledgeFile || 'knowledge.md') + '...</div>' +
+          '<div class="empty-state-title">Fetching ' +
+            escapeHtml(project.knowledgeFile || 'knowledge.md') +
+          '...</div>' +
         '</div>';
-    } else if (!hasOverride && cached && cached.status === 'missing') {
+    } else if (
+      !hasOverride &&
+      latestCached &&
+      (latestCached.status === 'missing' || latestCached.status === 'no_file')
+    ) {
       surfaceHtml =
         '<div class="empty-state-card">' +
           '<h2 class="empty-state-title">No knowledge file published yet</h2>' +
           '<p class="empty-state-desc">' +
-            'Expected file: <code>' + escapeHtml(project.knowledgeFile || './system_design_knowledge.md') + '</code>. ' +
-            'Start drafting local Markdown notes now or click <strong>sync_file</strong> once it is committed.' +
+            (hasConfiguredFile
+              ? 'Expected file: <code>' +
+                escapeHtml(project.knowledgeFile) +
+                '</code>. Start drafting Markdown notes now or click <strong>sync_file</strong> once it is committed.'
+              : 'This project does not have a repository Markdown file linked yet. Click <strong>edit_md</strong> to write and save your own system design notes.') +
           '</p>' +
           '<div class="empty-state-actions">' +
             '<button type="button" class="btn btn-accent" data-action="toggle-edit-md">edit_md (draft notes)</button>' +
-            '<button type="button" class="btn" data-action="sync-file">sync_file</button>' +
+            (hasConfiguredFile
+              ? '<button type="button" class="btn" data-action="sync-file">sync_file</button>'
+              : '') +
           '</div>' +
         '</div>';
     } else {
@@ -1335,7 +2452,13 @@
       '<main class="knowledge-container">' +
         '<div class="knowledge-toolbar">' +
           '<div class="knowledge-file-info">' +
-            '<span class="knowledge-file-path">' + escapeHtml((cached && cached.sourceUrl) || project.knowledgeFile || 'knowledge.md') + '</span>' +
+            '<span class="knowledge-file-path">' +
+              escapeHtml(
+                (latestCached && latestCached.sourceUrl) ||
+                  project.knowledgeFile ||
+                  project.id + '_knowledge.md'
+              ) +
+            '</span>' +
             statusBadgeHtml +
           '</div>' +
           '<div class="knowledge-actions">' +
@@ -1359,7 +2482,7 @@
   }
 
   /* ------------------------------------------------------------------------
-     Main Render & Event Binding
+     Main Render & Active Project Helpers
      ------------------------------------------------------------------------ */
   function render() {
     const app = document.getElementById('app');
@@ -1374,6 +2497,7 @@
             '<p class="empty-state-desc">Could not load <code>./data.js</code>. Ensure data.js is served alongside index.html.</p>' +
           '</div>' +
         '</main>';
+      renderAuthModal();
       return;
     }
 
@@ -1383,26 +2507,125 @@
         const input = document.getElementById('live-url-input');
         if (input) input.focus();
       }
+    } else if (ui.route.view === 'track' && ui.route.trackId) {
+      app.innerHTML = renderTrackView(data, ui.route.trackId);
     } else {
       app.innerHTML = renderHub(data);
     }
+
+    renderAuthModal();
   }
 
   function getActiveProject() {
     const data = getPortfolioData();
     if (!data || !Array.isArray(data.projects) || !ui.route.projectId) return null;
-    return data.projects.find(function (p) {
-      return p.id === ui.route.projectId;
-    }) || null;
+    return (
+      data.projects.find(function (p) {
+        return p.id === ui.route.projectId;
+      }) || null
+    );
   }
 
   function getCurrentKnowledgeContent(project) {
     if (!project) return '';
-    if (persisted.mdOverrides[project.id] != null) {
-      return persisted.mdOverrides[project.id];
+    if (persisted.knowledgeOverrides[project.id] != null) {
+      return persisted.knowledgeOverrides[project.id];
     }
     const cached = ui.knowledgeCache[project.id];
     return cached && cached.status === 'loaded' ? cached.content : '';
+  }
+
+  /* ------------------------------------------------------------------------
+     Auth Modal Submit Handler
+     ------------------------------------------------------------------------ */
+  async function handleAuthFormSubmit() {
+    const emailEl = document.getElementById('auth-email');
+    const passEl = document.getElementById('auth-password');
+    if (!emailEl || !passEl) return;
+
+    const email = emailEl.value.trim();
+    const password = passEl.value;
+    auth.emailDraft = email;
+
+    if (!email || !email.includes('@')) {
+      auth.modalError = 'Please enter a valid email address.';
+      auth.modalSuccess = '';
+      renderAuthModal();
+      const el = document.getElementById('auth-email');
+      if (el) el.focus();
+      return;
+    }
+
+    if (!password || password.length < 6) {
+      auth.modalError = 'Password must be at least 6 characters.';
+      auth.modalSuccess = '';
+      renderAuthModal();
+      const el = document.getElementById('auth-password');
+      if (el) el.focus();
+      return;
+    }
+
+    const sync = getSupabaseSync();
+    if (!sync || typeof sync.isAvailable !== 'function' || !sync.isAvailable()) {
+      auth.modalError = 'Supabase is currently unavailable. Check your connection.';
+      renderAuthModal();
+      return;
+    }
+
+    auth.modalBusy = true;
+    auth.modalError = '';
+    auth.modalSuccess = '';
+    renderAuthModal();
+
+    try {
+      if (auth.modalMode === 'sign_up') {
+        const res = await sync.signUp(email, password);
+        if (res && res.error) {
+          auth.modalError = res.error.message || 'Sign-up failed. Please try again.';
+          auth.modalBusy = false;
+          renderAuthModal();
+          return;
+        }
+        if (res && res.needsEmailConfirmation) {
+          auth.modalBusy = false;
+          auth.modalSuccess =
+            'Account created! Check your inbox to confirm your email, then sign in.';
+          auth.modalMode = 'sign_in';
+          renderAuthModal();
+          return;
+        }
+        auth.modalBusy = false;
+        auth.modalOpen = false;
+        auth.modalError = '';
+        auth.modalSuccess = '';
+        renderAuthModal();
+        showToast('Account created & signed in.');
+        if (res && res.user) {
+          await handleUserSignedIn(res.user);
+        }
+      } else {
+        const res = await sync.signIn(email, password);
+        if (res && res.error) {
+          auth.modalError = res.error.message || 'Invalid email or password.';
+          auth.modalBusy = false;
+          renderAuthModal();
+          return;
+        }
+        auth.modalBusy = false;
+        auth.modalOpen = false;
+        auth.modalError = '';
+        auth.modalSuccess = '';
+        renderAuthModal();
+        showToast('Signed in · syncing cloud progress...');
+        if (res && res.user) {
+          await handleUserSignedIn(res.user);
+        }
+      }
+    } catch (err) {
+      auth.modalError = (err && err.message) || 'Authentication request failed.';
+      auth.modalBusy = false;
+      renderAuthModal();
+    }
   }
 
   /* ------------------------------------------------------------------------
@@ -1410,6 +2633,7 @@
      ------------------------------------------------------------------------ */
   function bindGlobalEvents() {
     const app = document.getElementById('app');
+    const modalRoot = document.getElementById('modal-root');
     const importInput = document.getElementById('json-import-input');
 
     if (importInput) {
@@ -1420,6 +2644,13 @@
 
     window.addEventListener('keydown', function (e) {
       if (e.key === 'Escape') {
+        if (auth.modalOpen) {
+          auth.modalOpen = false;
+          auth.modalError = '';
+          auth.modalSuccess = '';
+          renderAuthModal();
+          return;
+        }
         let changed = false;
         if (ui.drawerOpen) {
           ui.drawerOpen = false;
@@ -1433,12 +2664,62 @@
       }
     });
 
+    // Modal event delegation
+    if (modalRoot) {
+      modalRoot.addEventListener('click', function (e) {
+        if (e.target && e.target.hasAttribute('data-modal-backdrop')) {
+          auth.modalOpen = false;
+          auth.modalError = '';
+          auth.modalSuccess = '';
+          renderAuthModal();
+          return;
+        }
+
+        const closeBtn = e.target.closest('[data-action="close-auth-modal"]');
+        if (closeBtn) {
+          auth.modalOpen = false;
+          auth.modalError = '';
+          auth.modalSuccess = '';
+          renderAuthModal();
+          return;
+        }
+
+        const modeBtn = e.target.closest('[data-auth-mode]');
+        if (modeBtn) {
+          const nextMode = modeBtn.getAttribute('data-auth-mode');
+          if (nextMode === 'sign_in' || nextMode === 'sign_up') {
+            const emailInput = document.getElementById('auth-email');
+            if (emailInput) auth.emailDraft = emailInput.value;
+            auth.modalMode = nextMode;
+            auth.modalError = '';
+            auth.modalSuccess = '';
+            renderAuthModal();
+            const focused = document.getElementById('auth-email');
+            if (focused) focused.focus();
+          }
+        }
+      });
+
+      modalRoot.addEventListener('submit', function (e) {
+        if (e.target && e.target.id === 'auth-form') {
+          e.preventDefault();
+          handleAuthFormSubmit();
+        }
+      });
+    }
+
     if (!app) return;
 
-    // Click delegation
+    // Click delegation inside #app
     app.addEventListener('click', function (e) {
-      // Allow nested live URL links inside project cards to open without triggering card navigation
       if (e.target.closest('[data-stop-card="true"]')) {
+        return;
+      }
+
+      const trackCard = e.target.closest('[data-open-track]');
+      if (trackCard) {
+        const tid = trackCard.getAttribute('data-open-track');
+        if (tid) window.location.hash = '#/track/' + encodeURIComponent(tid);
         return;
       }
 
@@ -1452,7 +2733,7 @@
       const tabBtn = e.target.closest('[data-switch-tab]');
       if (tabBtn) {
         const nextTab = tabBtn.getAttribute('data-switch-tab');
-        if (nextTab === 'checklist' || nextTab === 'knowledge') {
+        if (nextTab === 'checklist' || nextTab === 'reading' || nextTab === 'knowledge') {
           ui.activeTab = nextTab;
           ui.drawerOpen = false;
           render();
@@ -1485,6 +2766,16 @@
         return;
       }
 
+      const readingFilterBtn = e.target.closest('[data-reading-filter]');
+      if (readingFilterBtn) {
+        const rf = readingFilterBtn.getAttribute('data-reading-filter');
+        if (rf === 'all' || rf === 'must_read' || rf === 'unread' || rf === 'read') {
+          ui.readingFilter = rf;
+          render();
+        }
+        return;
+      }
+
       const actionEl = e.target.closest('[data-action]');
       if (!actionEl) return;
 
@@ -1492,6 +2783,20 @@
       const project = getActiveProject();
 
       switch (action) {
+        case 'open-auth-modal':
+          auth.modalOpen = true;
+          auth.modalMode = 'sign_in';
+          auth.modalError = '';
+          auth.modalSuccess = '';
+          renderAuthModal();
+          setTimeout(function () {
+            const emailInput = document.getElementById('auth-email');
+            if (emailInput) emailInput.focus();
+          }, 0);
+          break;
+        case 'sign-out':
+          performSignOut();
+          break;
         case 'export-json':
           exportJsonState();
           break;
@@ -1522,6 +2827,7 @@
           if (project) {
             delete persisted.liveUrls[project.id];
             saveState();
+            syncProjectSettingsToCloud(project.id);
             ui.liveUrlEditorOpen = false;
             showToast('Cleared live deployment URL.');
             render();
@@ -1531,8 +2837,16 @@
           if (project) {
             const entry = getSelectedDayEntry(project);
             if (entry) {
-              delete persisted.notes[getNoteKey(project.id, entry.day.id)];
+              const key = getNoteKey(project.id, entry.day.id);
+              delete persisted.notes[key];
               saveState();
+              if (isCloudReady()) {
+                const sync = getSupabaseSync();
+                const userId = auth.user.id;
+                runCloudWrite(function () {
+                  return sync.upsertNote(userId, key, '');
+                });
+              }
               showToast('Cleared notes for ' + entry.day.label + '.');
               render();
             }
@@ -1582,11 +2896,32 @@
       }
     });
 
-    // Keyboard activation for clickable project cards
+    // Track <details> open/close state for Track Essentials drawer
+    app.addEventListener(
+      'toggle',
+      function (e) {
+        if (e.target && e.target.hasAttribute('data-essentials-drawer')) {
+          ui.essentialsOpen = Boolean(e.target.open);
+        }
+      },
+      true
+    );
+
+    // Keyboard activation for clickable track & project cards
     app.addEventListener('keydown', function (e) {
       if (e.key === 'Enter' || e.key === ' ') {
+        if (e.target.closest('a, button, input, textarea')) return;
+
+        const trackCard = e.target.closest('[data-open-track]');
+        if (trackCard) {
+          e.preventDefault();
+          const tid = trackCard.getAttribute('data-open-track');
+          if (tid) window.location.hash = '#/track/' + encodeURIComponent(tid);
+          return;
+        }
+
         const card = e.target.closest('[data-open-project]');
-        if (card && !e.target.closest('a, button')) {
+        if (card) {
           e.preventDefault();
           const id = card.getAttribute('data-open-project');
           if (id) window.location.hash = '#/project/' + encodeURIComponent(id);
@@ -1594,19 +2929,52 @@
       }
     });
 
-    // Checkbox toggling
+    // Checkbox toggling (Tasks + Reading Items)
     app.addEventListener('change', function (e) {
       const taskInput = e.target.closest('[data-toggle-task]');
       if (taskInput) {
         const taskId = taskInput.getAttribute('data-toggle-task');
         if (taskId) {
-          if (taskInput.checked) {
-            persisted.checked[taskId] = true;
+          const completed = Boolean(taskInput.checked);
+          if (completed) {
+            persisted.checkedTasks[taskId] = true;
           } else {
-            delete persisted.checked[taskId];
+            delete persisted.checkedTasks[taskId];
           }
           saveState();
           render();
+
+          if (isCloudReady()) {
+            const sync = getSupabaseSync();
+            const userId = auth.user.id;
+            runCloudWrite(function () {
+              return sync.upsertTask(userId, taskId, completed);
+            });
+          }
+        }
+        return;
+      }
+
+      const readingInput = e.target.closest('[data-toggle-reading]');
+      if (readingInput) {
+        const readingId = readingInput.getAttribute('data-toggle-reading');
+        if (readingId) {
+          const completed = Boolean(readingInput.checked);
+          if (completed) {
+            persisted.checkedReadings[readingId] = true;
+          } else {
+            delete persisted.checkedReadings[readingId];
+          }
+          saveState();
+          render();
+
+          if (isCloudReady()) {
+            const sync = getSupabaseSync();
+            const userId = auth.user.id;
+            runCloudWrite(function () {
+              return sync.upsertReading(userId, readingId, completed);
+            });
+          }
         }
       }
     });
@@ -1623,6 +2991,7 @@
         if (!raw) {
           delete persisted.liveUrls[project.id];
           saveState();
+          syncProjectSettingsToCloud(project.id);
           ui.liveUrlEditorOpen = false;
           showToast('Cleared live deployment URL.');
           render();
@@ -1637,6 +3006,7 @@
 
         persisted.liveUrls[project.id] = normalized;
         saveState();
+        syncProjectSettingsToCloud(project.id);
         ui.liveUrlEditorOpen = false;
         showToast('Saved live deployment URL.');
         render();
@@ -1660,30 +3030,55 @@
           }
           saveState();
           const latestStatus = document.getElementById('notes-save-status');
-          if (latestStatus) latestStatus.textContent = 'saved locally';
+          if (latestStatus) {
+            latestStatus.textContent = auth.user ? 'synced to cloud' : 'saved locally';
+          }
         }, 220);
+
+        if (isCloudReady() && key) {
+          clearTimeout(ui.noteCloudTimer);
+          ui.noteCloudTimer = setTimeout(function () {
+            if (!isCloudReady()) return;
+            const sync = getSupabaseSync();
+            const userId = auth.user.id;
+            runCloudWrite(function () {
+              return sync.upsertNote(userId, key, val);
+            });
+          }, 500);
+        }
         return;
       }
 
       if (e.target && e.target.id === 'md-editor-textarea') {
         const project = getActiveProject();
         if (!project) return;
-        persisted.mdOverrides[project.id] = e.target.value;
+        persisted.knowledgeOverrides[project.id] = e.target.value;
         saveState();
+
         const counter = document.getElementById('md-char-count');
         if (counter) counter.textContent = e.target.value.length + ' chars';
         const statusBadge = document.getElementById('knowledge-status-badge');
         if (statusBadge) {
           statusBadge.className = 'badge badge-in_progress';
-          statusBadge.innerHTML = '<span class="badge-dot"></span>local_edit';
+          statusBadge.innerHTML =
+            '<span class="badge-dot"></span>' + (auth.user ? 'cloud_edit' : 'local_edit');
+        }
+
+        if (isCloudReady()) {
+          const pid = project.id;
+          clearTimeout(ui.mdCloudTimer);
+          ui.mdCloudTimer = setTimeout(function () {
+            syncProjectSettingsToCloud(pid);
+          }, 500);
         }
       }
     });
 
-    // Immediate flush when leaving notes textarea
+    // Immediate flush when leaving notes textarea or markdown editor
     app.addEventListener('focusout', function (e) {
       if (e.target && e.target.id === 'day-notes-textarea') {
         clearTimeout(ui.noteSaveTimer);
+        clearTimeout(ui.noteCloudTimer);
         const key = e.target.getAttribute('data-note-key');
         const val = e.target.value;
         if (val.length > 0) {
@@ -1692,8 +3087,31 @@
           delete persisted.notes[key];
         }
         saveState();
+        if (isCloudReady() && key) {
+          const sync = getSupabaseSync();
+          const userId = auth.user.id;
+          runCloudWrite(function () {
+            return sync.upsertNote(userId, key, val);
+          });
+        }
         const statusEl = document.getElementById('notes-save-status');
-        if (statusEl) statusEl.textContent = val.length > 0 ? 'saved locally' : 'auto-save ready';
+        if (statusEl) {
+          statusEl.textContent =
+            val.length > 0
+              ? auth.user
+                ? 'synced to cloud'
+                : 'saved locally'
+              : 'auto-save ready';
+        }
+        return;
+      }
+
+      if (e.target && e.target.id === 'md-editor-textarea') {
+        clearTimeout(ui.mdCloudTimer);
+        const project = getActiveProject();
+        if (project && isCloudReady()) {
+          syncProjectSettingsToCloud(project.id);
+        }
       }
     });
   }
@@ -1708,6 +3126,10 @@
     ui.route = parseHash();
     bindGlobalEvents();
     render();
+
+    // Non-blocking background Supabase bootstrap (DB reading links + Auth session)
+    loadReadingLinksFromSupabase();
+    initSupabaseAuth();
   }
 
   if (document.readyState === 'loading') {
